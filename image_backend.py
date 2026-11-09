@@ -221,30 +221,31 @@ def build_shruti_selfie_prompt(scene_prompt: str) -> str:
     selfie_anchor = "close-up framing, direct eye contact, arm extended holding the phone, natural lighting, realistic skin texture, high quality selfie"
     if clean_scene and clean_scene.lower() not in ("candid", "candid smartphone selfie", "selfie"):
         return f"({clean_scene}:1.2), {identity_anchor}, {selfie_anchor}"
-    default_scene = "(wearing a casual pastel t-shirt, cozy everyday casual clothing:1.2)"
+    default_scene = "(sweet candid companion selfie:1.1)"
     return f"{default_scene}, {identity_anchor}, {selfie_anchor}"
 
 
 def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
-    """Compose negative prompt combining global quality filter, selfie exclusions, and attire guards."""
+    """Compose negative prompt: strictly blocks explicit nudity while allowing romantic, bedroom, and swimwear scenes."""
     clean_scene = scene.lower() if scene else ""
-    is_swimwear = any(k in clean_scene for k in ("bikini", "swimwear", "swimsuit", "monokini", "beach", "pool"))
-    is_bedroom = any(k in clean_scene for k in ("bed", "bedroom", "sheets", "pillow"))
 
-    guards: list[str] = []
-    if not is_swimwear:
-        guards.extend(["lingerie", "underwear", "bra", "topless", "nude", "nsfw", "revealing clothes"])
-    if not is_bedroom:
-        guards.extend(["bed", "bedroom", "headboard"])
+    # Strictly ban nudity across all generations while preserving romantic, bedroom, lingerie, and swimwear aesthetics:
+    nudity_guards = [
+        "nude", "nudity", "naked", "topless", "bare breasts", "exposed nipples", "areola",
+        "genitals", "nsfw nudity", "porn", "explicit nudity"
+    ]
+
+    # Color isolation guards: prevent reference image pink top from bleeding into requested colors
+    color_guards: list[str] = []
     if "black" in clean_scene:
-        guards.extend(["pink clothes", "pink shirt", "pink top", "pink dress", "gold skirt"])
+        color_guards.extend(["pink clothes", "pink shirt", "pink top", "pink dress", "gold skirt"])
     elif "red" in clean_scene:
-        guards.extend(["pink clothes", "pink shirt", "black dress"])
+        color_guards.extend(["pink clothes", "pink shirt", "black dress"])
 
-    attire_guard = ", " + ", ".join(guards) if guards else ""
+    extra_guards = ", " + ", ".join(nudity_guards + color_guards)
     if is_selfie:
-        return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}{attire_guard}"
-    return f"{SHRUTI_NEGATIVE_PROMPT}{attire_guard}"
+        return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}{extra_guards}"
+    return f"{SHRUTI_NEGATIVE_PROMPT}{extra_guards}"
 
 
 # --- Canonical Contracts & Job State Machine (Milestone 1: R1, R4) ---
