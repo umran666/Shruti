@@ -10,3 +10,5 @@ artifacts/
 .env
 .env.*
 node_modules/
+static/generated/
+master_prompt.txt

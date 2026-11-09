@@ -11,3 +11,5 @@ pydantic==2.12.5
 starlette==1.7.0
 uvicorn==0.46.0
 anyio==4.15.1
+diffusers>=0.28.0
+accelerate>=0.30.0

@@ -10,6 +10,8 @@ python_version: 3.10.13
 fullWidth: true
 models:
   - Umranz/Shruti-Soft-2.6b
+  - SG161222/Realistic_Vision_V5.1_noVAE
+  - KasugaiSakura/Qwen-Image-2.1-Uncensored-Abenzerps-GGUF
 ---
 
 # Shruti Soft Chat
@@ -74,6 +76,33 @@ This is limited English/Hinglish cue matching rather than general emotion
 recognition. Tone is recomputed from retained history after token-budget trimming;
 there is no global tone state, and New Chat resets it with the conversation.
 Romantic guidance stays non-graphic. Model compliance still requires evaluation.
+
+The server prompt limits Shruti to personal conversation, emotional support,
+everyday experiences, and non-graphic romance. It instructs her to warmly redirect
+coding, homework, factual Q&A, translation, research, and work deliverables while
+still listening to feelings about work or study. This restriction applies across
+all tones and remains best effort; there is no separate intent classifier.
+
+Long replies use bounded rounded corners and wrap inside the transcript. Streaming
+follows the newest reply while the reader is near the bottom; scrolling upward
+allows reading older messages. Sending a new message resumes following.
+
+## In-chat image generation and memories
+
+Shruti can share in-character selfies and photos of her day during conversation.
+Generation is triggered naturally when requested (e.g. "send me a selfie", "show me what you're doing")
+or via the **📸** camera button in the input bar.
+
+- **Modular Backend & Identity Consistency**: Photo prompts blend Shruti's canonical visual
+  profile (matching her avatar) with the active conversation context. The engine supports
+  Realistic Vision V5.1 (SD 1.5), FLUX.2 [klein] 4B, Z-Image-Turbo, or custom external endpoints,
+  configured via `IMAGE_PROVIDER`, `IMAGE_API_KEY`, `IMAGE_API_URL`, and `IMAGE_MODEL_ID`.
+  A high-availability cloud fallback ensures photos generate smoothly even when external keys are omitted.
+- **Hardware Isolation**: Image generation runs asynchronously outside of ZeroGPU allocation,
+  ensuring Shruti's text conversation remains fast, uninterrupted, and free of VRAM contention.
+- **Interactive UI**: Photos appear inline with an animated shimmer loading state, support
+  a fullscreen click-to-zoom Lightbox modal with download, and are saved to a session
+  **Memories** gallery drawer that clears on New Chat.
 
 ## Run locally
 

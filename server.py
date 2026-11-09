@@ -144,7 +144,8 @@ def create_app(
         if image_runtime is not None and not getattr(image_runtime, "is_mock", False):
             return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id)
         if hasattr(image_backend, "generate"):
-            if getattr(image_backend, "is_mock", False) and not (os.environ.get("TESTING") or os.environ.get("CI")):
+            is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
+            if is_prod and getattr(image_backend, "is_mock", False):
                 raise RuntimeError("Image generation is currently unavailable. Mock generation is disabled in production.")
             sig = inspect.signature(image_backend.generate)
             kwargs = {"scene": scene, "user_name": user_name}
@@ -233,11 +234,11 @@ def create_app(
                         if overridden or any(t in val_lower for t in _REFUSAL_TRIGGERS):
                             overridden = True
                             if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                                value = f"Coming right up! Here I am {intent_res.scene} for you. 📸✨"
+                                value = f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
                             elif intent_res.is_selfie:
-                                value = "Coming right up! Here is a sweet selfie just for you. ✨"
+                                value = "I'd love to! Taking a sweet selfie for you right now... ✨"
                             else:
-                                value = "Coming right up! Here is a photo just for you. 📸✨"
+                                value = "I'd love to! Snapping a photo for you right now... 📸💕"
                     yield value
             except (ValueError, TimeoutError) as error:
                 raise gr.Error(str(error)) from error

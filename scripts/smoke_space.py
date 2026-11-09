@@ -19,8 +19,11 @@ ORIGIN = "https://umranz-shruti-soft-chat.hf.space"
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--generate", action="store_true", help="Run two short GPU turns.")
+    parser.add_argument("--image", action="store_true", help="Run one on-demand image generation turn.")
     args = parser.parse_args()
     # Explicitly bypass any locally cached token when proving public access.
     api = HfApi(token=False)
@@ -88,8 +91,35 @@ def main():
         print(json.dumps(report, ensure_ascii=False))
         if not report["two_turn_memory_passed"]:
             raise RuntimeError("The second reply did not recall the codeword.")
-    else:
-        print(json.dumps(report, ensure_ascii=False))
+    if args.image:
+        import uuid
+
+        from gradio_client import Client
+        client = Client(REPO, token=get_token(), verbose=False)
+        img_start = time.monotonic()
+        test_req_id = str(uuid.uuid4())
+        test_sess_id = f"smoke-{uuid.uuid4().hex[:8]}"
+        img_job = client.submit(
+            scene="wearing a green saree",
+            user_name="Pilot",
+            request_id=test_req_id,
+            is_selfie=True,
+            session_id=test_sess_id,
+            api_name="/generate_image",
+        )
+        img_result = img_job.result(timeout=120)
+        report["image_generation"] = {
+            "elapsed_seconds": time.monotonic() - img_start,
+            "result": img_result,
+        }
+        if isinstance(img_result, dict) and "url" in img_result:
+            with httpx.Client(timeout=30) as http_client:
+                view_resp = http_client.get(ORIGIN + img_result["url"])
+                report["image_generation"]["view_status"] = view_resp.status_code
+                report["image_generation"]["view_content_type"] = view_resp.headers.get("content-type")
+                report["image_generation"]["view_bytes"] = len(view_resp.content)
+
+    print(json.dumps(report, ensure_ascii=False))
 
 
 if __name__ == "__main__":

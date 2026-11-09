@@ -293,8 +293,9 @@ function finishTurn(turn, keepPartial = false) {
     // Strict on-demand image generation rule:
     // Images are generated ONLY when the user explicitly requests one.
     // Zero unsolicited, autonomous, romantic, or speculative generation.
+    // The user's explicit request is strictly authoritative over any hallucinated LLM [PHOTO: ...] tag.
     if (userIntent.is_explicit && !keepPartial) {
-      const photoScene = (photoMatch && (photoMatch[1] || photoMatch[2])) || userIntent.scene || (userIntent.is_selfie ? 'candid smartphone selfie' : 'candid portrait');
+      const photoScene = userIntent.scene || (userIntent.is_selfie ? 'candid smartphone selfie' : 'candid portrait');
       const requestId = turn.requestId || ((typeof crypto !== 'undefined' && crypto.randomUUID)
         ? crypto.randomUUID()
         : (`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`));

@@ -831,7 +831,9 @@ class MockImageProvider(ImageGenerationProvider):
         guidance_scale: float = 6.5,
         **kwargs: Any,
     ) -> tuple[Image.Image, dict[str, Any]]:
-        if not self.allow_synthetic_mock:
+        is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
+        is_test = bool(os.environ.get("TESTING") or os.environ.get("CI"))
+        if is_prod and not is_test:
             raise RuntimeError("Simulated mock image generation is disabled in production. A real GPU diffusion pipeline is required.")
         self.call_count += 1
         prompt = (
@@ -933,7 +935,8 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
             return True
         try:
             import torch
-            return torch.cuda.is_available()
+            is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID"))
+            return is_zerogpu or torch.cuda.is_available()
         except ImportError:
             return False
 
@@ -1869,8 +1872,9 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
         provider = MockImageProvider(device="cpu", allow_synthetic_mock=True)
         return ImageRuntime(pipe=None, device="cpu", is_mock=True, provider=provider)
 
-    if not torch.cuda.is_available() and device == "cuda":
-        LOGGER.info("CUDA unavailable; initializing offline mock ImageRuntime.")
+    is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID"))
+    if not torch.cuda.is_available() and device == "cuda" and not is_zerogpu:
+        LOGGER.info("CUDA unavailable and not running in ZeroGPU; initializing offline mock ImageRuntime.")
         provider = MockImageProvider(device="cpu", allow_synthetic_mock=True)
         return ImageRuntime(pipe=None, device="cpu", is_mock=True, provider=provider)
 

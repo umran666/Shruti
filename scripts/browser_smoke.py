@@ -1,10 +1,9 @@
-"""Verify the deployed private UI using auth headers, without putting tokens in JavaScript."""
+"""Verify the public browser's actual streaming client with two native GPU turns."""
 
 import json
 import time
 from pathlib import Path
 
-from huggingface_hub import get_token
 from playwright.sync_api import sync_playwright
 
 ORIGIN = "https://umranz-shruti-soft-chat.hf.space"
@@ -12,22 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    token = get_token()
-    if not token:
-        raise RuntimeError("Sign in locally before the private browser check.")
     artifacts = ROOT / "artifacts"
     artifacts.mkdir(exist_ok=True)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         context = browser.new_context(viewport={"width": 1280, "height": 800})
 
-        def authenticate(route):
-            # Only this exact private origin receives authorization. CDN requests do not.
-            headers = dict(route.request.headers)
-            headers["authorization"] = f"Bearer {token}"
-            route.continue_(headers=headers)
-
-        context.route(ORIGIN + "/**", authenticate)
         page = context.new_page()
         page.goto(ORIGIN, wait_until="domcontentloaded", timeout=90000)
         page.locator("#name-input").fill("Pilot")
@@ -36,8 +25,8 @@ def main():
         replies = page.locator('[data-role="assistant"]:not([data-kind="welcome"]) .bot-bubble')
         results = []
         for index, message in enumerate([
-            "My favourite flower is marigold. Please acknowledge in a short sentence.",
-            "Which flower did I mention? Answer with its name.",
+            "My favourite flower is marigold. I wanted you to know a little about me.",
+            "Do you remember my favourite flower?",
         ]):
             started = time.monotonic()
             page.locator("#chat-input").fill(message)
@@ -50,8 +39,6 @@ def main():
                             "total_seconds": time.monotonic() - started})
         if "marigold" not in results[-1]["reply"].lower():
             raise RuntimeError("The browser's second turn did not recall the flower.")
-        if token in page.content():
-            raise RuntimeError("A credential unexpectedly appeared in the page HTML.")
         page.screenshot(path=str(artifacts / "deployed-desktop.png"))
         page.set_viewport_size({"width": 390, "height": 844})
         if page.evaluate("document.documentElement.scrollWidth > innerWidth"):
@@ -61,7 +48,7 @@ def main():
         page.locator("#screen-welcome").wait_for(state="visible")
         if page.locator(".message-wrapper").count():
             raise RuntimeError("New Chat left old messages behind.")
-        report = {"private_browser_auth": "Authorization header restricted to Space origin",
+        report = {"public_browser_auth": "Anonymous browser; no token supplied or injected",
                   "browser": "Chrome headless", "two_turn_memory_passed": True,
                   "native_gpu_turns": results, "mobile_overflow": False,
                   "new_chat_cleared": True}

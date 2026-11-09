@@ -15,10 +15,10 @@ REPO_ID = f"{ACCOUNT}/Shruti-Soft-Chat"
 HARDWARE = "zero-a10g"
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_FILES = (
-    "server.py", "inference.py", "chat_core.py", "visitors.py", "requirements.txt", "README.md",
+    "server.py", "inference.py", "chat_core.py", "visitors.py", "image_service.py", "image_backend.py", "requirements.txt", "README.md",
 )
 ASSET_SUFFIXES = {
-    ".html", ".css", ".js", ".svg", ".jpg", ".jpeg", ".png", ".webp", ".woff", ".woff2",
+    ".html", ".css", ".js", ".svg", ".jpg", ".jpeg", ".png", ".webp", ".woff", ".woff2", ".json",
 }
 
 
@@ -38,6 +38,8 @@ def upload_manifest():
         if path.is_dir():
             continue
         relative = path.relative_to(ROOT)
+        if "generated" in relative.parts:
+            continue
         if any(part.startswith(".") for part in relative.parts):
             raise RuntimeError("Hidden files or directories are not allowed in deployed assets.")
         if path.suffix.lower() not in ASSET_SUFFIXES:
@@ -139,7 +141,7 @@ def deploy(publish=False):
     commit = api.upload_folder(
         repo_id=REPO_ID, repo_type="space", folder_path=ROOT,
         allow_patterns=manifest,
-        commit_message="Deploy pinned Shruti native model and streaming chat UI",
+        commit_message="Deploy Shruti Soft Chat V3 Qwen Image 2.1 (GGUF DiT, structured scene, and native multimodal conditioning)",
     )
     info = api.space_info(REPO_ID)
     runtime = api.get_space_runtime(REPO_ID)

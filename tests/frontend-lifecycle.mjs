@@ -14,6 +14,10 @@ class Element {
     this.dataset = {};
     this.value = '';
     this.textContent = '';
+    this.scrollHeight = 600;
+    this.clientHeight = 600;
+    this.scrollTop = 0;
+    this.scrollCalls = [];
     this.listeners = new Map();
     this.classList = { add() {}, remove() {} };
   }
@@ -30,13 +34,17 @@ class Element {
     this.parent = null;
   }
   focus() {}
-  scrollTo() {}
+  scrollTo(options) {
+    this.scrollCalls.push(options);
+    this.scrollTop = Math.max(0, Math.min(options.top, this.scrollHeight - this.clientHeight));
+  }
   animate() { return { cancel() {} }; }
 }
 
-function setup(client) {
+function setup(client, { deferFrames = false } = {}) {
   const elements = new Map();
   const timers = new Map();
+  const frames = [];
   let timerId = 0;
   const document = {
     getElementById(id) {
@@ -52,20 +60,99 @@ function setup(client) {
     localStorage: { removeItem() {} },
     setTimeout(callback) { const id = ++timerId; timers.set(id, callback); return id; },
     clearTimeout(id) { timers.delete(id); },
-    requestAnimationFrame(callback) { callback(); },
+    requestAnimationFrame(callback) { if (deferFrames) frames.push(callback); else callback(); },
     stopAmbientParticles() {}, startAmbientParticles() {}, cancelWelcomeEffects() {},
     welcomeHeartBurst() {}, revealMessage() {}, heartBurst() {}, attachInputGlow() {}, addShimmer() {},
     fixtureClient: client
   });
   vm.runInContext(`${source}
     connectModel = async () => fixtureClient;
-    globalThis.frontend = { state, sendMessage, stopGeneration, handleReset, handleNameSubmit, init };`, context);
+    globalThis.frontend = { state, sendMessage, stopGeneration, handleReset, handleNameSubmit, init, scrollToBottom };`, context);
   const frontend = context.frontend;
   frontend.init();
   frontend.state.currentScreen = 'chat';
   frontend.state.userName = 'Maya';
-  return { ...frontend, elements, timers, context, history: () => JSON.parse(JSON.stringify(frontend.state.history)) };
+  return { ...frontend, elements, timers, frames, context,
+    flushFrames() { frames.splice(0).forEach(callback => callback()); },
+    history: () => JSON.parse(JSON.stringify(frontend.state.history)) };
 }
+
+test('stream scrolling coalesces frames and never animates each token', () => {
+  const ui = setup(transport(), { deferFrames: true });
+  const transcript = ui.elements.get('chat-messages');
+  ui.scrollToBottom(); ui.scrollToBottom(); ui.scrollToBottom();
+  assert.equal(ui.frames.length, 1);
+  transcript.scrollHeight = 1400;
+  ui.flushFrames();
+  assert.equal(transcript.scrollCalls.length, 1);
+  assert.equal(transcript.scrollCalls[0].top, 1400);
+  assert.equal(transcript.scrollCalls[0].behavior, 'instant');
+});
+
+test('reader can scroll up during output and resume within 80px of bottom', () => {
+  const ui = setup(transport(), { deferFrames: true });
+  const transcript = ui.elements.get('chat-messages');
+  const scroll = () => transcript.listeners.get('scroll').forEach(listener => listener());
+  transcript.scrollHeight = 1600;
+  transcript.scrollTop = 1000;
+  scroll();
+  transcript.scrollTop = 100;
+  scroll();
+  ui.scrollToBottom();
+  assert.equal(ui.frames.length, 0);
+  transcript.scrollTop = 919; // 81px from bottom.
+  scroll(); ui.scrollToBottom();
+  assert.equal(ui.frames.length, 0);
+  transcript.scrollTop = 920;
+  scroll(); ui.scrollToBottom();
+  assert.equal(ui.frames.length, 1);
+  transcript.scrollTop = 0; scroll(); // Cancel following before the queued frame runs.
+  ui.flushFrames();
+  assert.equal(transcript.scrollCalls.length, 0);
+  ui.scrollToBottom(true); ui.flushFrames();
+  assert.equal(transcript.scrollCalls.length, 1);
+});
+
+test('delayed automatic scroll events after content growth do not detach following', () => {
+  const ui = setup(transport(), { deferFrames: true });
+  const transcript = ui.elements.get('chat-messages');
+  const scroll = () => transcript.listeners.get('scroll').forEach(listener => listener());
+  transcript.scrollHeight = 1600;
+  ui.scrollToBottom(); ui.flushFrames();
+  assert.equal(transcript.scrollTop, 1000);
+  transcript.scrollHeight = 2000; // Next token arrives before the automatic scroll event.
+  scroll();
+  ui.scrollToBottom();
+  assert.equal(ui.frames.length, 1);
+  ui.flushFrames();
+  assert.equal(transcript.scrollTop, 1400);
+  transcript.scrollTop = 900; scroll(); // Actual upward reader movement still detaches.
+  ui.scrollToBottom();
+  assert.equal(ui.frames.length, 0);
+});
+
+test('upward movement before its scroll event also cancels an already queued frame', () => {
+  const ui = setup(transport(), { deferFrames: true });
+  const transcript = ui.elements.get('chat-messages');
+  transcript.scrollHeight = 1600;
+  ui.scrollToBottom(); ui.flushFrames();
+  ui.scrollToBottom();
+  transcript.scrollTop = 0;
+  ui.flushFrames();
+  assert.equal(transcript.scrollCalls.length, 1);
+});
+
+test('New Chat invalidates queued scroll work from the previous chat', () => {
+  const ui = setup(transport(), { deferFrames: true });
+  const transcript = ui.elements.get('chat-messages');
+  ui.scrollToBottom();
+  ui.handleReset();
+  ui.flushFrames();
+  assert.equal(transcript.scrollCalls.length, 0);
+  ui.state.currentScreen = 'chat';
+  ui.scrollToBottom(); ui.flushFrames();
+  assert.equal(transcript.scrollCalls.length, 1);
+});
 
 function jobFixture() {
   const events = [];
