@@ -197,30 +197,42 @@ SHRUTI_SCENES = {
 
 
 def build_shruti_prompt(scene_prompt: str) -> str:
-    """Build a complete Shruti portrait prompt using Layer 1 + Layer 2 + Layer 3."""
+    """Build a complete Shruti portrait prompt using Layer 1 + Layer 2 + Layer 3.
+
+    Stable Diffusion 1.5's CLIP text encoder hard-truncates at 77 tokens.
+    Placing the user's explicit scene/attire FIRST ensures it receives primary attention
+    and is never truncated.
+    """
     clean_scene = " ".join(scene_prompt.strip().split()) if scene_prompt else ""
-    parts = [SHRUTI_IDENTITY_PROMPT, SHRUTI_PHOTO_STYLE_PROMPT]
+    identity_anchor = "candid portrait of a young South Asian woman in her early 20s, pretty Indian face, dark wavy hair, gentle smile"
+    style_anchor = "photorealistic, highly detailed, realistic skin texture, soft flattering lighting, high quality lifestyle photography"
     if clean_scene:
-        parts.append(clean_scene)
-    return ", ".join(parts)
+        return f"{clean_scene}, {identity_anchor}, {style_anchor}"
+    return f"{identity_anchor}, {style_anchor}"
 
 
 def build_shruti_selfie_prompt(scene_prompt: str) -> str:
-    """Build a complete Shruti selfie prompt using Layer 1 + Layer 2 (Selfie) + Layer 3."""
+    """Build a complete Shruti selfie prompt using Layer 1 + Layer 2 (Selfie) + Layer 3.
+
+    Stable Diffusion 1.5's CLIP text encoder hard-truncates at 77 tokens.
+    """
     clean_scene = " ".join(scene_prompt.strip().split()) if scene_prompt else ""
-    parts = [SHRUTI_IDENTITY_PROMPT, SHRUTI_SELFIE_STYLE_PROMPT]
-    if clean_scene:
-        parts.append(clean_scene)
-    else:
-        parts.append(SHRUTI_SCENES["bedroom_selfie"])
-    return ", ".join(parts)
+    identity_anchor = "candid smartphone selfie of a young South Asian woman in her early 20s, pretty Indian face, dark wavy hair, gentle smile"
+    selfie_anchor = "close-up framing, direct eye contact, arm extended holding the phone, natural lighting, realistic skin texture, high quality selfie"
+    if clean_scene and clean_scene.lower() not in ("candid", "candid smartphone selfie", "selfie"):
+        return f"{clean_scene}, {identity_anchor}, {selfie_anchor}"
+    default_scene = "wearing a casual pastel t-shirt, cozy everyday casual clothing"
+    return f"{default_scene}, {identity_anchor}, {selfie_anchor}"
 
 
-def build_shruti_negative_prompt(is_selfie: bool = True) -> str:
-    """Compose negative prompt combining global quality filter and selfie-specific exclusions."""
+def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
+    """Compose negative prompt combining global quality filter, selfie exclusions, and attire guards."""
+    clean_scene = scene.lower() if scene else ""
+    is_swimwear = any(k in clean_scene for k in ("bikini", "swimwear", "swimsuit", "monokini", "beach", "pool"))
+    attire_guard = "" if is_swimwear else ", lingerie, underwear, bra, topless, nude, nsfw, revealing clothes"
     if is_selfie:
-        return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}"
-    return SHRUTI_NEGATIVE_PROMPT
+        return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}{attire_guard}"
+    return f"{SHRUTI_NEGATIVE_PROMPT}{attire_guard}"
 
 
 # --- Canonical Contracts & Job State Machine (Milestone 1: R1, R4) ---
@@ -1063,7 +1075,7 @@ class MockImageProvider(ImageGenerationProvider):
         neg_prompt = (
             negative_prompt
             if negative_prompt and negative_prompt != DEFAULT_NEGATIVE_PROMPT
-            else build_shruti_negative_prompt(is_selfie=is_selfie)
+            else build_shruti_negative_prompt(is_selfie=is_selfie, scene=scene)
         )
 
         lower_scene = scene.lower()
@@ -1183,7 +1195,7 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         neg_prompt = (
             negative_prompt
             if negative_prompt and negative_prompt != DEFAULT_NEGATIVE_PROMPT
-            else build_shruti_negative_prompt(is_selfie=is_selfie)
+            else build_shruti_negative_prompt(is_selfie=is_selfie, scene=scene)
         )
 
         identity_mode = "ip_adapter_conditioned" if self.ip_adapter_loaded else "prompt_anchor_fallback"
@@ -1990,7 +2002,7 @@ class ImageRuntime:
         negative_prompt_final = (
             negative_prompt
             if negative_prompt != DEFAULT_NEGATIVE_PROMPT
-            else build_shruti_negative_prompt(is_selfie=is_selfie_final)
+            else build_shruti_negative_prompt(is_selfie=is_selfie_final, scene=clean_scene)
         )
         clean_name = user_name.strip() or "you"
         caption = f"A little selfie for {clean_name} 💕" if not scene.strip() else f"Here's a photo for {clean_name}! 📸✨"
