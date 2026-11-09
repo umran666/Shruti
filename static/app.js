@@ -309,34 +309,45 @@ function finishTurn(turn, keepPartial = false) {
   chatInput.focus();
 }
 
-async function addPhotoMessage(scene, requestId = '', isSelfie = true) {
-  const wrapper = document.createElement('div');
-  wrapper.classList.add('message-wrapper', 'bot-wrapper');
-  wrapper.dataset.role = 'assistant';
-  wrapper.dataset.type = 'photo';
+async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingCard = null) {
+  const currentEpoch = state.epoch;
+  let card = existingCard;
+  let shimmer = null;
 
-  const avatar = document.createElement('div');
-  avatar.classList.add('bot-avatar-dot');
-  avatar.setAttribute('aria-hidden', 'true');
-  const avatarImg = document.createElement('img');
-  avatarImg.src = '/static/Shruti.jpeg';
-  avatarImg.alt = '';
-  avatarImg.classList.add('avatar-img');
-  avatar.appendChild(avatarImg);
-  wrapper.appendChild(avatar);
+  if (!card) {
+    const wrapper = document.createElement('div');
+    wrapper.classList.add('message-wrapper', 'bot-wrapper');
+    wrapper.dataset.role = 'assistant';
+    wrapper.dataset.type = 'photo';
 
-  const card = document.createElement('div');
-  card.classList.add('photo-card');
+    const avatar = document.createElement('div');
+    avatar.classList.add('bot-avatar-dot');
+    avatar.setAttribute('aria-hidden', 'true');
+    const avatarImg = document.createElement('img');
+    avatarImg.src = '/static/Shruti.jpeg';
+    avatarImg.alt = '';
+    avatarImg.classList.add('avatar-img');
+    avatar.appendChild(avatarImg);
+    wrapper.appendChild(avatar);
 
-  const shimmer = document.createElement('div');
-  shimmer.classList.add('photo-shimmer');
-  shimmer.innerHTML = `<span class="photo-shimmer-spinner">📸</span><span>Shruti is taking a ${isSelfie ? 'selfie' : 'photo'} for you… 💕</span>`;
-  card.appendChild(shimmer);
+    card = document.createElement('div');
+    card.classList.add('photo-card');
 
-  wrapper.appendChild(card);
-  chatMessages.appendChild(wrapper);
-  revealMessage(wrapper, 'left');
-  scrollToBottom(true);
+    shimmer = document.createElement('div');
+    shimmer.classList.add('photo-shimmer');
+    shimmer.innerHTML = `<span class="photo-shimmer-spinner">📸</span><span>Shruti is taking a ${isSelfie ? 'selfie' : 'photo'} for you… 💕</span>`;
+    card.appendChild(shimmer);
+
+    wrapper.appendChild(card);
+    chatMessages.appendChild(wrapper);
+    revealMessage(wrapper, 'left');
+    scrollToBottom(true);
+  } else {
+    shimmer = document.createElement('div');
+    shimmer.classList.add('photo-shimmer');
+    shimmer.innerHTML = `<span class="photo-shimmer-spinner">📸</span><span>Shruti is retrying your ${isSelfie ? 'selfie' : 'photo'}… 💕</span>`;
+    card.replaceChildren(shimmer);
+  }
 
   try {
     const res = await fetch('/api/image', {
@@ -350,8 +361,10 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true) {
         is_selfie: isSelfie
       })
     });
+    if (state.epoch !== currentEpoch) return;
     if (!res.ok) throw new Error('Photo generation failed');
     const data = await res.json();
+    if (state.epoch !== currentEpoch) return;
     if (!data.url) throw new Error('Invalid photo response');
 
     card.replaceChildren();
@@ -379,6 +392,7 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true) {
     updateMemoriesUI();
     scrollToBottom(true);
   } catch (err) {
+    if (state.epoch !== currentEpoch) return;
     console.warn('Could not generate image:', err);
     card.replaceChildren();
     const errBox = document.createElement('div');
@@ -396,8 +410,7 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true) {
     retryBtn.style.cursor = 'pointer';
     retryBtn.style.marginLeft = '8px';
     retryBtn.addEventListener('click', () => {
-      card.replaceChildren(shimmer);
-      void addPhotoMessage(scene, requestId, isSelfie);
+      void addPhotoMessage(scene, requestId, isSelfie, card);
     });
     errBox.appendChild(retryBtn);
     card.appendChild(errBox);

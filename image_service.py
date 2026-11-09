@@ -24,10 +24,13 @@ from typing import Any
 
 from image_backend import (
     DEFAULT_NEGATIVE_PROMPT,
+    IMAGE_MODEL_ID,
     PRIVATE_GENERATED_DIR,
     QWEN_MODEL_REPO,
     SHRUTI_CANONICAL_PROMPT,
+    CanonicalPhotoRequest,
     ImageGenerationProvider,
+    ImageJobState,
     ImageRuntime,
     MockImageProvider,
     QwenImage21Provider,
@@ -35,6 +38,7 @@ from image_backend import (
     ensure_storage_dirs,
     get_image_provider,
     load_image_runtime,
+    verify_image_output,
 )
 
 LOGGER = logging.getLogger("image_service")
@@ -46,7 +50,10 @@ NEGATIVE_PROMPT_DEFAULT = DEFAULT_NEGATIVE_PROMPT
 DEFAULT_TIMEOUT = 25  # seconds
 
 __all__ = [
+    "CanonicalPhotoRequest",
     "DEFAULT_TIMEOUT",
+    "IMAGE_MODEL_ID",
+    "ImageJobState",
     "NEGATIVE_PROMPT_DEFAULT",
     "SHRUTI_IDENTITY_ANCHOR",
     "ImageConfig",
@@ -59,21 +66,22 @@ __all__ = [
     "build_prompt",
     "get_image_provider",
     "load_image_runtime",
+    "verify_image_output",
 ]
 
 
 @dataclass
 class ImageConfig:
-    provider: str = "qwen"  # qwen | realistic_vision | sd15 | mock | flux_klein | z_image_turbo | custom
+    provider: str = "sd15"  # sd15 | realistic_vision | qwen | mock | flux_klein | z_image_turbo | custom
     api_key: str = ""
     api_url: str = ""
-    model_id: str = QWEN_MODEL_REPO
+    model_id: str = IMAGE_MODEL_ID
     fallback_enabled: bool = True
     timeout: int = DEFAULT_TIMEOUT
 
     @classmethod
     def from_env(cls) -> "ImageConfig":
-        provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
+        provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
         api_key = (
             os.environ.get("IMAGE_API_KEY")
             or os.environ.get("HF_TOKEN")
@@ -84,7 +92,7 @@ class ImageConfig:
         model_id = os.environ.get("IMAGE_MODEL_ID", "").strip()
 
         if not model_id:
-            if provider in ("qwen", "qwen_image_2.1", "auto"):
+            if provider in ("qwen", "qwen_image_2.1"):
                 model_id = QWEN_MODEL_REPO
             elif provider in ("mock", "mock_runtime"):
                 model_id = "mock_synthetic_generator"
@@ -93,7 +101,7 @@ class ImageConfig:
             elif provider == "z_image_turbo":
                 model_id = "stabilityai/sdxl-turbo"
             else:
-                model_id = "SG161222/Realistic_Vision_V5.1_noVAE"
+                model_id = IMAGE_MODEL_ID
 
         fallback_str = os.environ.get("IMAGE_FALLBACK_ENABLED", "true").strip().lower()
         fallback_enabled = fallback_str not in ("0", "false", "no")
@@ -182,6 +190,7 @@ class ImageService:
         *,
         negative_prompt: str = NEGATIVE_PROMPT_DEFAULT,
         is_selfie: bool = True,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Generate an image using session-isolated request-ID idempotency and capability-token protection."""
         req_id = request_id.strip() if request_id.strip() else uuid.uuid4().hex
@@ -256,6 +265,7 @@ class ImageService:
                     session_id=sess_id,
                     negative_prompt=negative_prompt,
                     is_selfie=is_selfie,
+                    **kwargs,
                 )
                 return _store_and_return(result)
 

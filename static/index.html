@@ -13,13 +13,13 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Quicksand:wght@500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261108-v2-live" />
 </head>
 <body>
   <aside class="visitor-counter" title="Total page visits since tracking began; refreshes count as new visits, not unique people.">
     <span>Visitors:</span> <strong id="visitor-count" aria-live="polite">…</strong>
   </aside>
-  <script src="/static/visitors.js" defer></script>
+  <script src="/static/visitors.js?v=20261108-v2-live" defer></script>
 
   <!-- ============================================================
        SCREEN 1 — WELCOME (Pixel-Perfect Match with Picture 2)
@@ -62,6 +62,8 @@
         </form>
       </div>
     </div>
+
+
 
   </section>
 
@@ -110,7 +112,12 @@
           Your AI Companion
         </span>
       </div>
-      <button id="menu-reset" type="button" class="chat-control new-chat-btn" aria-label="Start a new chat">New Chat</button>
+      <div class="chat-header-actions">
+        <button id="gallery-btn" type="button" class="chat-control gallery-btn" aria-label="Open Memories Gallery" title="Memories & Photos">
+          📸 Memories <span id="gallery-count" class="gallery-badge" hidden>0</span>
+        </button>
+        <button id="menu-reset" type="button" class="chat-control new-chat-btn" aria-label="Start a new chat">New Chat</button>
+      </div>
     </header>
 
     <!-- Chat body -->
@@ -139,6 +146,7 @@
         ></textarea>
 
         <div class="input-actions">
+          <button id="photo-btn" type="button" class="photo-btn" aria-label="Request photo or selfie" title="Ask Shruti for a photo">📸</button>
           <div class="send-btn-wrap">
             <button id="send-btn" type="button" class="shimmer-btn" aria-label="Send message" title="Send">💕</button>
             <span class="send-sparkle">✦</span>
@@ -148,14 +156,43 @@
       </div>
     </footer>
 
+
+
   </section>
 
 
   <!-- ============================================================
        SCRIPTS  (load order matters)
        ============================================================ -->
-  <script src="/static/animations.js" defer></script>
-  <script src="/static/app.js" defer></script>
+  <!-- Lightbox Modal -->
+  <div id="lightbox-modal" class="lightbox-modal" hidden aria-hidden="true" role="dialog" aria-label="Photo Preview">
+    <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+    <div class="lightbox-content">
+      <button id="lightbox-close" class="lightbox-close-btn" aria-label="Close photo preview">✕</button>
+      <img id="lightbox-img" src="" alt="Shruti's photo" class="lightbox-image" />
+      <div class="lightbox-footer">
+        <p id="lightbox-caption" class="lightbox-caption"></p>
+        <a id="lightbox-download" href="#" download="shruti_photo.jpg" class="lightbox-download-btn" title="Download Photo">⬇ Save</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Memories Gallery Drawer -->
+  <aside id="memories-drawer" class="memories-drawer" hidden aria-hidden="true" role="dialog" aria-label="Memories Gallery">
+    <div class="memories-backdrop" id="memories-backdrop"></div>
+    <div class="memories-panel">
+      <div class="memories-header">
+        <h3>Memories & Photos 💕</h3>
+        <button id="memories-close" class="memories-close-btn" aria-label="Close memories gallery">✕</button>
+      </div>
+      <div id="memories-grid" class="memories-grid">
+        <p class="memories-empty">No photos yet. Ask Shruti for a selfie or tap 📸 to share a moment!</p>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/static/animations.js?v=20261108-v2-live" defer></script>
+  <script src="/static/app.js?v=20261108-v2-live" defer></script>
 
 </body>
 </html>

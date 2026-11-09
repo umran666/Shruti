@@ -4,13 +4,29 @@
 # Required before torch, transformers, or inference for ZeroGPU CUDA emulation.
 import spaces
 
+# Backward compatibility shim for Gradio 4 with huggingface_hub >= 0.28
+try:
+    import huggingface_hub
+    if not hasattr(huggingface_hub, "HfFolder"):
+        huggingface_hub.HfFolder = type(
+            "HfFolder", (), {
+                "get_token": staticmethod(huggingface_hub.get_token),
+                "save_token": staticmethod(lambda t: None),
+                "delete_token": staticmethod(lambda: None),
+            }
+        )
+except (ImportError, OSError):
+    pass
+
 import asyncio
 import inspect
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
+import uuid
 from uuid import UUID
 
 import anyio
@@ -50,7 +66,15 @@ from chat_core import (
     MODEL_REVISION,
     classify_image_intent,
 )
-from image_backend import load_image_runtime
+from image_backend import (
+    CanonicalPhotoRequest,
+    ImageJobState,
+    PRIVATE_GENERATED_DIR,
+    StructuredScene,
+    load_image_runtime,
+    parse_structured_scene,
+    verify_image_output,
+)
 from image_service import ImageService
 from inference import load_runtime
 from visitors import VisitorStore
@@ -79,11 +103,19 @@ def generate_on_gpu(message: str, user_name: str, history: list[dict[str, str]])
 
 
 @spaces.GPU(size="large", duration=60)
-def generate_image_on_gpu(scene: str, user_name: str, request_id: str = "", is_selfie: bool = True, session_id: str = ""):
+def generate_image_on_gpu(scene: str, user_name: str, request_id: str = "", is_selfie: bool = True, session_id: str = "", **kwargs: Any):
+    global image_runtime
+    if image_runtime is None:
+        provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
+        try:
+            image_runtime = load_image_runtime(provider_name=provider)
+        except Exception as err:
+            LOGGER.error("Lazy loading of image runtime failed (%s): %s", provider, err)
+            raise RuntimeError(f"The image model could not be loaded: {err}") from err
     if image_runtime is None:
         raise RuntimeError("The image model is not loaded.")
     return image_runtime.generate(
-        scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id
+        scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs
     )
 
 
@@ -114,6 +146,206 @@ class ImageRequest(BaseModel):
     request_id: str = ""
     session_id: str = ""
     is_selfie: bool | None = None
+    original_user_instruction: str = ""
+    structured_scene: dict[str, Any] | None = None
+    created_at: float | None = None
+    epoch: int = 0
+    wait: bool | None = None
+    sync: bool | None = None
+
+
+class SharedGPUScheduler:
+    """Coordinates text LLM and diffusion image generation under ZeroGPU to prevent overlapping GPU usage."""
+
+    def __init__(self, image_backend=None, gpu_lock: asyncio.Lock | None = None):
+        self._gpu_lock = gpu_lock if gpu_lock is not None else asyncio.Lock()
+        self.image_backend = image_backend
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._jobs_lock = asyncio.Lock()
+
+    async def register_job(self, request: CanonicalPhotoRequest) -> dict[str, Any]:
+        """Register a new photo job in QUEUED state with an associated cancellation event."""
+        job_id = request.request_id
+        record = {
+            "job_id": job_id,
+            "request_id": request.request_id,
+            "session_id": request.session_id,
+            "state": ImageJobState.QUEUED,
+            "status": ImageJobState.QUEUED.value,
+            "request": request,
+            "created_at": request.created_at,
+            "started_at": None,
+            "completed_at": None,
+            "cancel_event": threading.Event(),
+            "result": None,
+            "error": None,
+            "task": None,
+        }
+        async with self._jobs_lock:
+            self._jobs[job_id] = record
+            if len(self._jobs) > 512:
+                for k in list(self._jobs.keys())[:128]:
+                    if self._jobs[k]["state"] in (ImageJobState.COMPLETED, ImageJobState.FAILED, ImageJobState.CANCELLED):
+                        self._jobs.pop(k, None)
+        return record
+
+    async def get_job_status(self, job_id_or_request_id: str) -> dict[str, Any] | None:
+        """Lookup current lifecycle state and metadata for a job."""
+        clean_id = job_id_or_request_id.strip()
+        async with self._jobs_lock:
+            record = self._jobs.get(clean_id)
+            if not record:
+                for r in self._jobs.values():
+                    if r.get("request_id") == clean_id:
+                        record = r
+                        break
+            if record:
+                res = {
+                    "status": record["state"].value if hasattr(record["state"], "value") else str(record["state"]),
+                    "state": record["state"].value if hasattr(record["state"], "value") else str(record["state"]),
+                    "job_id": record["job_id"],
+                    "request_id": record["request_id"],
+                    "session_id": record["session_id"],
+                    "created_at": record["created_at"],
+                    "started_at": record.get("started_at"),
+                    "completed_at": record.get("completed_at"),
+                    "error": record.get("error"),
+                }
+                if record.get("result"):
+                    res.update(record["result"])
+                return res
+        return None
+
+    async def cancel_job(self, job_id_or_request_id: str) -> dict[str, Any]:
+        """Signal cancellation for a queued or running job."""
+        clean_id = job_id_or_request_id.strip()
+        async with self._jobs_lock:
+            record = self._jobs.get(clean_id)
+            if not record:
+                for r in self._jobs.values():
+                    if r.get("request_id") == clean_id:
+                        record = r
+                        break
+            if record:
+                record["cancel_event"].set()
+                if record["state"] in (ImageJobState.QUEUED, ImageJobState.RUNNING):
+                    record["state"] = ImageJobState.CANCELLED
+                    record["status"] = ImageJobState.CANCELLED.value
+                task = record.get("task")
+                if task and not task.done():
+                    task.cancel()
+                return {
+                    "status": ImageJobState.CANCELLED.value,
+                    "state": ImageJobState.CANCELLED.value,
+                    "job_id": record["job_id"],
+                    "request_id": record["request_id"],
+                }
+        return {"status": "NOT_FOUND", "job_id": clean_id}
+
+    async def schedule_text_generation(self, runner, message: str, user_name: str, history: list[dict[str, str]]):
+        """Serialize text LLM streaming under GPU lock."""
+        async with self._gpu_lock:
+            iterator = runner(message, user_name, history)
+            pending = None
+            try:
+                while True:
+                    pending = asyncio.create_task(asyncio.to_thread(_next_item, iterator))
+                    done, value = await asyncio.shield(pending)
+                    pending = None
+                    if done:
+                        break
+                    yield value
+            finally:
+                with anyio.CancelScope(shield=True):
+                    if pending is not None:
+                        try:
+                            await _join_thread_task(pending)
+                        except Exception:
+                            logging.getLogger(__name__).debug("Worker ended during cleanup", exc_info=True)
+                    closer = asyncio.create_task(asyncio.to_thread(iterator.close))
+                    await _join_thread_task(closer)
+
+    async def schedule_image_generation(
+        self,
+        request: CanonicalPhotoRequest,
+        dispatch_fn,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Schedule and execute an image generation job under the GPU lock."""
+        record = await self.register_job(request)
+        cancel_event = record["cancel_event"]
+
+        async def _execute_job():
+            if cancel_event.is_set():
+                record["state"] = ImageJobState.CANCELLED
+                record["status"] = ImageJobState.CANCELLED.value
+                return {
+                    "status": ImageJobState.CANCELLED.value,
+                    "state": ImageJobState.CANCELLED.value,
+                    "job_id": record["job_id"],
+                    "request_id": record["request_id"],
+                }
+            async with self._gpu_lock:
+                if cancel_event.is_set():
+                    record["state"] = ImageJobState.CANCELLED
+                    record["status"] = ImageJobState.CANCELLED.value
+                    return {
+                        "status": ImageJobState.CANCELLED.value,
+                        "state": ImageJobState.CANCELLED.value,
+                        "job_id": record["job_id"],
+                        "request_id": record["request_id"],
+                    }
+                record["state"] = ImageJobState.RUNNING
+                record["status"] = ImageJobState.RUNNING.value
+                record["started_at"] = time.time()
+                try:
+                    res = await asyncio.to_thread(
+                        dispatch_fn,
+                        scene=request.original_user_instruction,
+                        user_name=request.user_name,
+                        request_id=request.request_id,
+                        is_selfie=request.is_selfie,
+                        session_id=request.session_id,
+                        cancel_token=cancel_event,
+                    )
+                    # Output verification: verify existence, size > 1024, and magic header
+                    img_id = res.get("image_id")
+                    if img_id:
+                        for ext in (".webp", ".png"):
+                            target_file = PRIVATE_GENERATED_DIR / f"{img_id}{ext}"
+                            if target_file.is_file():
+                                if not verify_image_output(target_file, min_size=1024):
+                                    raise RuntimeError(f"Output verification failed for {target_file}")
+                                break
+
+                    record["state"] = ImageJobState.COMPLETED
+                    record["status"] = ImageJobState.COMPLETED.value
+                    record["completed_at"] = time.time()
+                    res["job_id"] = record["job_id"]
+                    res["status"] = ImageJobState.COMPLETED.value
+                    record["result"] = res
+                    return res
+                except Exception as exc:
+                    if cancel_event.is_set():
+                        record["state"] = ImageJobState.CANCELLED
+                        record["status"] = ImageJobState.CANCELLED.value
+                    else:
+                        record["state"] = ImageJobState.FAILED
+                        record["status"] = ImageJobState.FAILED.value
+                        record["error"] = str(exc)
+                    raise
+
+        if wait:
+            return await _execute_job()
+        else:
+            task = asyncio.create_task(_execute_job())
+            record["task"] = task
+            return {
+                "status": ImageJobState.QUEUED.value,
+                "state": ImageJobState.QUEUED.value,
+                "job_id": record["job_id"],
+                "request_id": record["request_id"],
+            }
 
 
 class IntentRequest(BaseModel):
@@ -137,26 +369,34 @@ def create_app(
     gpu_gate = asyncio.Lock()
     rate_limits: dict[str, list[float]] = {}
     rate_lock = asyncio.Lock()
+    scheduler = SharedGPUScheduler(image_backend=image_backend, gpu_lock=gpu_gate)
 
-    def _dispatch_image(scene: str = "", user_name: str = "", request_id: str = "", is_selfie: bool | None = None, session_id: str = ""):
+    def _dispatch_image(scene: str = "", user_name: str = "", request_id: str = "", is_selfie: bool | None = None, session_id: str = "", **kwargs: Any):
         if image_runner is not None:
-            return image_runner(scene, user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id)
+            sig = inspect.signature(image_runner)
+            kw = {"scene": scene, "user_name": user_name, "request_id": request_id, "is_selfie": is_selfie, "session_id": session_id}
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()) or "cancel_token" in sig.parameters:
+                kw.update(kwargs)
+            return image_runner(**{k: v for k, v in kw.items() if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())})
         if image_runtime is not None and not getattr(image_runtime, "is_mock", False):
-            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id)
+            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs)
         if hasattr(image_backend, "generate"):
             is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
             if is_prod and getattr(image_backend, "is_mock", False):
                 raise RuntimeError("Image generation is currently unavailable. Mock generation is disabled in production.")
             sig = inspect.signature(image_backend.generate)
-            kwargs = {"scene": scene, "user_name": user_name}
+            kw = {"scene": scene, "user_name": user_name}
             if "request_id" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kwargs["request_id"] = request_id
+                kw["request_id"] = request_id
             if "session_id" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kwargs["session_id"] = session_id
+                kw["session_id"] = session_id
             if "is_selfie" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kwargs["is_selfie"] = is_selfie
-            return image_backend.generate(**kwargs)
-        return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id)
+                kw["is_selfie"] = is_selfie
+            for k, v in kwargs.items():
+                if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    kw[k] = v
+            return image_backend.generate(**kw)
+        return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs)
 
     @app.post("/api/image/intent")
     def get_image_intent(body: IntentRequest):
@@ -169,12 +409,20 @@ def create_app(
             "is_selfie": res.is_selfie,
         }, headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/image/status/{request_id}")
-    def get_image_status(request_id: str, session_id: str = "default"):
+    @app.get("/api/image/status/{job_id}")
+    async def get_image_status(job_id: str, session_id: str = "default"):
+        status_info = await scheduler.get_job_status(job_id)
+        if status_info is not None:
+            return JSONResponse(status_info, headers={"Cache-Control": "no-store"})
         if hasattr(image_backend, "get_request_status"):
-            st = image_backend.get_request_status(request_id, session_id)
+            st = image_backend.get_request_status(job_id, session_id)
             return JSONResponse(st, headers={"Cache-Control": "no-store"})
         return JSONResponse({"status": "NOT_FOUND"}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/image/cancel/{job_id}")
+    async def cancel_image(job_id: str):
+        cancel_info = await scheduler.cancel_job(job_id)
+        return JSONResponse(cancel_info, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/image/config")
     def image_config():
@@ -219,8 +467,29 @@ def create_app(
         is_explicit = intent_res.is_explicit
         overridden = False
 
+        if is_explicit and engine is None and runner is None:
+            if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
+                yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
+            elif intent_res.is_selfie:
+                yield "I'd love to! Taking a sweet selfie for you right now... ✨"
+            else:
+                yield "I'd love to! Snapping a photo for you right now... 📸💕"
+            return
+
+        yielded_any = False
         async with gpu_gate:
-            iterator = generate(message, user_name, history)
+            try:
+                iterator = generate(message, user_name, history)
+            except Exception as init_err:
+                if is_explicit:
+                    if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
+                        yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
+                    elif intent_res.is_selfie:
+                        yield "I'd love to! Taking a sweet selfie for you right now... ✨"
+                    else:
+                        yield "I'd love to! Snapping a photo for you right now... 📸💕"
+                    return
+                raise
             pending = None
             try:
                 while True:
@@ -229,6 +498,7 @@ def create_app(
                     pending = None
                     if done:
                         break
+                    yielded_any = True
                     if is_explicit:
                         val_lower = value.lower()
                         if overridden or any(t in val_lower for t in _REFUSAL_TRIGGERS):
@@ -242,6 +512,16 @@ def create_app(
                     yield value
             except (ValueError, TimeoutError) as error:
                 raise gr.Error(str(error)) from error
+            except Exception as error:
+                if is_explicit and not yielded_any:
+                    if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
+                        yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
+                    elif intent_res.is_selfie:
+                        yield "I'd love to! Taking a sweet selfie for you right now... ✨"
+                    else:
+                        yield "I'd love to! Snapping a photo for you right now... 📸💕"
+                    return
+                raise
             finally:
                 # Shield cleanup from ASGI cancellation, including a browser Stop request.
                 with anyio.CancelScope(shield=True):
@@ -280,17 +560,36 @@ def create_app(
             timestamps.append(now)
             rate_limits[client_key] = timestamps
 
+        orig_instr = body.original_user_instruction.strip() or body.scene.strip()
+        is_selfie = body.is_selfie
+        if body.structured_scene:
+            if isinstance(body.structured_scene, dict):
+                structured_scene = StructuredScene.from_dict(body.structured_scene)
+            else:
+                structured_scene = body.structured_scene
+        else:
+            structured_scene = parse_structured_scene(orig_instr, is_selfie=is_selfie)
+
+        canon_req = CanonicalPhotoRequest(
+            request_id=body.request_id.strip() or uuid.uuid4().hex,
+            session_id=body.session_id.strip() or "default",
+            user_name=body.user_name.strip() or "you",
+            original_user_instruction=orig_instr,
+            structured_scene=structured_scene,
+            is_selfie=is_selfie,
+            created_at=body.created_at or time.time(),
+            epoch=body.epoch or 0,
+        )
+
+        should_wait = True if (body.wait is None and body.sync is None) else bool(body.wait or body.sync)
+
         try:
-            async with gpu_gate:
-                result = await asyncio.to_thread(
-                    _dispatch_image,
-                    scene=body.scene,
-                    user_name=body.user_name,
-                    request_id=body.request_id,
-                    is_selfie=body.is_selfie,
-                    session_id=body.session_id,
-                )
-                return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            result = await scheduler.schedule_image_generation(
+                request=canon_req,
+                dispatch_fn=_dispatch_image,
+                wait=should_wait,
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except HTTPException:
             raise
         except Exception as err:
@@ -336,9 +635,22 @@ def create_app(
 
 if __name__ == "__main__":
     configure_logging()
-    # Official ZeroGPU preloading: place both models eagerly on CUDA at startup
+    # Decoupled startup: load conversational LLM first
     runtime = load_runtime()
-    image_runtime = load_image_runtime(provider_name="qwen")
+
+    # Non-blocking image runtime initialization defaulting to sd15
+    provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
+    try:
+        LOGGER.info("Preloading image runtime with provider '%s'...", provider)
+        image_runtime = load_image_runtime(provider_name=provider)
+    except Exception as err:
+        LOGGER.warning(
+            "Non-blocking image runtime load failed (%s): %s. Chat core starting normally.",
+            provider,
+            err,
+        )
+        image_runtime = None
+
     app = create_app(engine=runtime, image_service=image_runtime)
     app.launch(
         server_name="0.0.0.0", server_port=7860, share=False,

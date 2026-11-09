@@ -141,7 +141,7 @@ def deploy(publish=False):
     commit = api.upload_folder(
         repo_id=REPO_ID, repo_type="space", folder_path=ROOT,
         allow_patterns=manifest,
-        commit_message="Deploy Shruti Soft Chat V3 Qwen Image 2.1 (GGUF DiT, structured scene, and native multimodal conditioning)",
+        commit_message="Deploy Shruti Soft Chat: Decoupled ZeroGPU Architecture & SD 1.5 IP-Adapter Production Restore",
     )
     info = api.space_info(REPO_ID)
     runtime = api.get_space_runtime(REPO_ID)

@@ -26,7 +26,8 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -222,6 +223,58 @@ def build_shruti_negative_prompt(is_selfie: bool = True) -> str:
     return SHRUTI_NEGATIVE_PROMPT
 
 
+# --- Canonical Contracts & Job State Machine (Milestone 1: R1, R4) ---
+
+
+class ImageJobState(str, Enum):
+    """Explicit finite state machine states for image generation jobs."""
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+WEBP_RIFF_MAGIC = b"RIFF"
+WEBP_FORMAT_MAGIC = b"WEBP"
+MIN_VALID_IMAGE_SIZE = 1024  # bytes
+
+
+def verify_image_output(
+    file_path: Path | str,
+    min_size: int = MIN_VALID_IMAGE_SIZE,
+    require_png: bool = False,
+) -> bool:
+    """Verify generated image file on disk prior to transitioning to COMPLETED."""
+    p = Path(file_path)
+    if not p.is_file():
+        LOGGER.warning("Output verification failed: %s does not exist on disk", p)
+        return False
+
+    try:
+        size = p.stat().st_size
+        if size <= min_size:
+            LOGGER.warning("Output verification failed: %s size %d <= %d bytes", p, size, min_size)
+            return False
+
+        with open(p, "rb") as f:
+            header = f.read(16)
+
+        if header.startswith(PNG_MAGIC):
+            return True
+
+        if not require_png and (p.suffix.lower() == ".webp" or header.startswith(WEBP_RIFF_MAGIC)):
+            if header.startswith(WEBP_RIFF_MAGIC) and header[8:12] == WEBP_FORMAT_MAGIC:
+                return True
+
+        LOGGER.warning("Output verification failed: %s has invalid magic header: %r", p, header[:8])
+        return False
+    except OSError as exc:
+        LOGGER.warning("Output verification error for %s: %s", p, exc)
+        return False
+
+
 # --- Structured Scene Model & Multi-Slot Semantic Parser (Milestone 2: R3, R4) ---
 
 
@@ -237,6 +290,7 @@ class StructuredScene:
     lighting: str | None = None
     camera: str | None = None
     identity: str = "Indian woman in her early 20s with long dark hair"
+    residual_attributes: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize structured scene attributes to a dictionary."""
@@ -248,6 +302,7 @@ class StructuredScene:
         valid_fields = {
             "subject", "scene_type", "outfit", "color",
             "location", "lighting", "camera", "identity",
+            "residual_attributes",
         }
         filtered = {k: v for k, v in data.items() if k in valid_fields}
         return cls(**filtered)
@@ -255,6 +310,67 @@ class StructuredScene:
     def to_qwen_prompt(self, has_image_ref: bool = True) -> tuple[str, str]:
         """Synthesize multimodal prompt and negative prompt for Qwen-Image-2.1."""
         return compile_qwen_prompt(self, has_image_ref=has_image_ref)
+
+
+@dataclass
+class CanonicalPhotoRequest:
+    """Strongly-typed canonical contract representing a user photo generation request."""
+
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    session_id: str = "default"
+    user_name: str = "you"
+    original_user_instruction: str = ""
+    structured_scene: StructuredScene = field(default_factory=lambda: StructuredScene())
+    is_selfie: bool | None = None
+    created_at: float = field(default_factory=time.time)
+    epoch: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize canonical request to a JSON-compatible dictionary."""
+        return {
+            "request_id": self.request_id,
+            "session_id": self.session_id,
+            "user_name": self.user_name,
+            "original_user_instruction": self.original_user_instruction,
+            "structured_scene": self.structured_scene.to_dict() if hasattr(self.structured_scene, "to_dict") else asdict(self.structured_scene),
+            "is_selfie": self.is_selfie,
+            "created_at": self.created_at,
+            "epoch": self.epoch,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CanonicalPhotoRequest":
+        """Deserialize canonical request from dictionary with backwards-compatibility fallbacks."""
+        req_id = str(data.get("request_id") or uuid.uuid4().hex)
+        sess_id = str(data.get("session_id") or "default")
+        user_name = str(data.get("user_name") or "you")
+        orig_instr = str(data.get("original_user_instruction") or data.get("scene") or "")
+
+        is_selfie = data.get("is_selfie")
+        if is_selfie is not None:
+            is_selfie = bool(is_selfie)
+
+        scene_raw = data.get("structured_scene")
+        if isinstance(scene_raw, StructuredScene):
+            structured_scene = scene_raw
+        elif isinstance(scene_raw, dict):
+            structured_scene = StructuredScene.from_dict(scene_raw)
+        else:
+            structured_scene = parse_structured_scene(orig_instr, is_selfie=is_selfie)
+
+        created_at = float(data.get("created_at") or time.time())
+        epoch = int(data.get("epoch") or 0)
+
+        return cls(
+            request_id=req_id,
+            session_id=sess_id,
+            user_name=user_name,
+            original_user_instruction=orig_instr,
+            structured_scene=structured_scene,
+            is_selfie=is_selfie,
+            created_at=created_at,
+            epoch=epoch,
+        )
 
 
 def compile_qwen_prompt(
@@ -310,6 +426,10 @@ def compile_qwen_prompt(
             parts.append(lt)
         else:
             parts.append(f"under {lt}")
+
+    # Residual unparsed attributes
+    if scene.residual_attributes:
+        parts.append(scene.residual_attributes)
 
     # Camera / Framing
     if scene.camera:
@@ -417,11 +537,26 @@ def parse_structured_scene(
         outfit = "saree"
     elif re.search(r"\bsa(?:ree|ri)\b", lower):
         outfit = "saree"
+    elif m := re.search(r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(\w+)\s+)?(bikinis?|swimwears?|swimsuits?|bathing\s+suits?|monokinis?)\b", lower):
+        matched_item = m.group(2).lower()
+        if "bikini" in matched_item:
+            outfit = "bikini"
+        elif "monokini" in matched_item:
+            outfit = "monokini"
+        elif "swimsuit" in matched_item:
+            outfit = "swimsuit"
+        elif "bathing suit" in matched_item:
+            outfit = "bathing suit"
+        else:
+            outfit = "swimwear"
+        matched_col = (m.group(1) or "").lower()
+        if matched_col in ("red", "green", "blue", "yellow", "pink", "purple", "black", "white", "gold", "golden", "emerald", "maroon", "orange", "floral", "pastel"):
+            color = matched_col
     elif re.search(r"\b(?:modern\s+navy\s+blazer|navy\s+blazer)\b", lower):
         outfit, color = "blazer", "navy"
     elif re.search(r"\bmodern\s+blazer\b", lower):
         outfit, color = "blazer", "modern"
-    elif re.search(r"\b(?:blazer|suit)\b", lower):
+    elif re.search(r"\b(?:blazer|business\s+suit|pant\s*suit|(?<!bathing\s)(?<!swim)suit)\b", lower):
         outfit = "blazer"
         if "navy" in lower:
             color = "navy"
@@ -545,6 +680,73 @@ def parse_structured_scene(
         elif re.search(r"\bcity\s+lights\b", lower):
             lighting = "glowing city lights"
 
+    # 5. Residual unparsed attributes extraction
+    # Mask all recognized tokens to discover user-specified accessories, actions, or arbitrary attributes
+    all_known_patterns = [
+        r"\b(?:send\s+(?:me\s+)?(?:a\s+)?|can\s+you\s+(?:take|send)\s+(?:a\s+)?|take\s+(?:a\s+)?|generate\s+(?:an?\s+)?image\s+of\s+|your\s+photo|selfie\s+of\s+you|pic\s+of\s+yourself|picture\s+of\s+you|photo\s+of\s+you|selfies?|portraits?|photos?|pictures?|pics?)\b",
+        r"\b(?:85mm\s*(?:portrait\s*lens|lens)?|35mm\s*(?:natural\s*photography\s*lens|lens)?|close-up\s+smartphone\s+camera|smartphone\s*camera|smartphone)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:red|green|blue|yellow|pink|purple|black|white|gold|golden|emerald|maroon|orange|traditional)\s+sa(?:ree|ri)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?sa(?:ree|ri)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(\w+)\s+)?(?:bikinis?|swimwears?|swimsuits?|bathing\s+suits?|monokinis?)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:modern\s+navy\s+blazer|navy\s+blazer|modern\s+blazer|blazer|business\s+suit|pant\s*suit|suit)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:black\s+evening\s+gown|black\s+dress|black\s+gown|evening\s+gown|evening\s+dress|gown)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:traditional\s+lehenga|golden\s+lehenga|lehenga|ghagra|choli)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(?:soft\s+)?(?:pastel\s+)?(?:lavender|cream|cozy)\s+)?(?:cozy\s+knit\s+sweater|knit\s+sweater|sweater|cardigan|knit)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:blue\s+)?(?:denim\s+jacket|denim|jeans)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:traditional\s+kurti|floral\s+kurti|kurti|salwar|anarkali)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:floral\s+summer\s+dress|summer\s+dress|sundress|floral\s+dress|pastel\s+dress|dress)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:lush\s+)?(?:green\s+)?(?:botanical\s+garden|garden|park|lawn|nature|botanical)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:serene\s+)?(?:ocean\s+)?(?:beach|ocean|sea|seaside|coast)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:city\s+rooftop|rooftop|terrace|balcony)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:festive\s+celebration|festival|fireworks|celebration|mela|diwali)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:scenic\s+)?(?:mountain\s+overlook|mountain|mountains|hills?|alpine|peaks?)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:city\s+street|street|urban|paris)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:cozy\s+aesthetic\s+)?(?:cozy\s+bedroom|bedroom|bed)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:cozy\s+rustic\s+cabin|rustic\s+cabin|wooden\s+cabin|cabin)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:modern\s+professional\s+)?(?:modern\s+office|office|workplace|desk|meeting)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:quiet\s+cozy\s+)?(?:quiet\s+library|library\s+corner|library|bookshelves?|reading\s+room|bookstore)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:warm\s+aesthetic\s+)?(?:coffee\s+shop|cafe)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:indoors?|indoor|modern\s+room|living\s+room)\b",
+        r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?autumn\s+leaves\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:vibrant\s+)?(?:neon\s+lights?|neon\s+glow|neon)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:candlelight|candle\s+light|candle\s+glow|candle)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:warm\s+moody|moody)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:dramatic\s+)?(?:nighttime\s+ambient|nighttime|midnight|dark\s+night|dark|evening|night)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:warm\s+)?(?:late-afternoon\s+)?(?:golden\s+hour|golden-hour|sunset|dusk)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:soft\s+fresh\s+morning\s+)?(?:sunrise|morning|dawn)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:rainy\s+afternoon|rainy|monsoon|rain)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:soft\s+glowing\s+ambient\s+)?(?:fairy\s+lights?|ambient\s+lights?)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:natural\s+soft\s+daylight|bright\s+daylight|natural\s+daylight|daylight|sunny|sunlight)\b",
+        r"\b(?:under\s+|at\s+|in\s+)?(?:glowing\s+)?(?:city\s+lights|bokeh\s+lights|lights)\b",
+    ]
+    spans = []
+    for pat in all_known_patterns:
+        for m_pat in re.finditer(pat, lower):
+            spans.append(m_pat.span())
+    residuals = []
+    if spans:
+        spans.sort(key=lambda s: s[0])
+        merged = []
+        for s, e in spans:
+            if not merged or s > merged[-1][1]:
+                merged.append((s, e))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        curr = 0
+        for s, e in merged:
+            if s > curr:
+                gap = cleaned_no_quotes[curr:s]
+                cg = _clean_residual_chunk(gap, is_outdoor=is_outdoor, is_night=is_night)
+                if cg:
+                    residuals.append(cg)
+            curr = max(curr, e)
+        if curr < len(cleaned_no_quotes):
+            gap = cleaned_no_quotes[curr:]
+            cg = _clean_residual_chunk(gap, is_outdoor=is_outdoor, is_night=is_night)
+            if cg:
+                residuals.append(cg)
+    residual_attributes = ", ".join(residuals) if residuals else None
+
     return StructuredScene(
         subject="Shruti",
         scene_type=stype,
@@ -554,19 +756,22 @@ def parse_structured_scene(
         lighting=lighting,
         camera=camera,
         identity="Indian woman in her early 20s with long dark hair",
+        residual_attributes=residual_attributes,
     )
 
 
 # Backward-compatible Constants for Residual Extraction
 RESIDUAL_LEADING_STRIP = {
-    "in", "at", "on", "by", "with", "near", "of", "a", "an", "the", "and", "or", "to", "for"
+    "in", "at", "on", "by", "near", "of", "a", "an", "the", "and", "or", "to", "for", "over", "under"
 }
 RESIDUAL_TRAILING_STRIP = {
-    "in", "at", "on", "by", "with", "near", "of", "a", "an", "the", "and", "or", "to", "for"
+    "in", "at", "on", "by", "with", "near", "of", "a", "an", "the", "and", "or", "to", "for", "over", "under"
 }
 RESIDUAL_STOPWORDS = {
     "a", "an", "the", "in", "on", "at", "by", "near", "with", "and", "or", "of",
-    "to", "for", "from", "her", "my", "she", "wearing", "is", "are", "taking",
+    "to", "for", "from", "her", "my", "she", "wearing", "is", "are", "taking", "over", "under",
+    "photo", "picture", "pic", "selfie", "selfies", "portrait", "portraits", "me", "you", "your",
+    "sitting", "standing",
 }
 
 
@@ -578,14 +783,14 @@ def _clean_residual_chunk(chunk: str, is_outdoor: bool = False, is_night: bool =
 
     if is_outdoor:
         c = re.sub(
-            r"\b(?:indoors?|indoor\s+room|living\s+room|bedroom|bright\s+modern\s+room|modern\s+room)\b",
+            r"\b(?:indoors?|indoor\s+room|living\s+room|bedroom|bright\s+modern\s+room|modern\s+room|office|desk|workplace|library|reading\s+room|bookshelves?|bookstore|cabin)\b",
             "",
             c,
             flags=re.I,
         ).strip(" ,;.-")
     if is_night:
         c = re.sub(
-            r"\b(?:bright\s+daylight|natural\s+daylight|daylight|sunny|afternoon|sunrise|morning)\b",
+            r"\b(?:bright\s+daylight|natural\s+daylight|daylight|sunny|sunlight|afternoon|sunrise|morning|dawn|golden\s+hour|golden-hour|sunset|dusk)\b",
             "",
             c,
             flags=re.I,
@@ -633,6 +838,12 @@ def enrich_scene_prompt(user_text: str, is_selfie: bool | None = None) -> tuple[
                     "wearing a beautiful elegant traditional saree with intricate gold border details, "
                     "matching blouse, small red bindi, delicate gold jewelry"
                 )
+        elif scene_obj.outfit in ("bikini", "swimwear", "swimsuit", "bathing suit", "monokini"):
+            col_str = f"{scene_obj.color} " if scene_obj.color else ""
+            if scene_obj.outfit == "swimwear":
+                components.append(f"wearing stylish {col_str}swimwear")
+            else:
+                components.append(f"wearing a stylish {col_str}{scene_obj.outfit}")
         elif scene_obj.outfit in ("evening gown", "dress"):
             if scene_obj.color == "black":
                 components.append("wearing an elegant black dress and evening gown, subtle delicate gold jewelry")
@@ -695,6 +906,10 @@ def enrich_scene_prompt(user_text: str, is_selfie: bool | None = None) -> tuple[
             components.append("indoors in a comfortable bright modern room")
         else:
             components.append(f"in {loc}")
+
+    # Residual unparsed attributes (accessories, actions, novel attributes)
+    if scene_obj.residual_attributes:
+        components.append(scene_obj.residual_attributes)
 
     # Lighting
     if scene_obj.lighting:
@@ -832,6 +1047,9 @@ class MockImageProvider(ImageGenerationProvider):
         guidance_scale: float = 6.5,
         **kwargs: Any,
     ) -> tuple[Image.Image, dict[str, Any]]:
+        cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
+        if cancel_token and cancel_token.is_set():
+            raise RuntimeError("Diffusion generation cancelled")
         is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
         is_test = bool(os.environ.get("TESTING") or os.environ.get("CI"))
         if is_prod and not is_test:
@@ -920,8 +1138,7 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         self.device = device
         self.ip_adapter_loaded = ip_adapter_loaded
         self.ip_adapter_scale = ip_adapter_scale
-        has_cuda = torch.cuda.is_available() if torch is not None else False
-        self.is_mock = is_mock or (pipe is None and (bool(os.environ.get("TESTING") or os.environ.get("CI")) or not has_cuda))
+        self.is_mock = bool(is_mock)
         self._available = available
         self.model_id = IMAGE_MODEL_ID
         self.vae_id = VAE_MODEL_ID
@@ -976,10 +1193,14 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
             else "IP-Adapter weights offline; using canonical prompt anchor. Facial features will exhibit variance across different scenes."
         )
 
+        cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
+        if cancel_token and cancel_token.is_set():
+            raise RuntimeError("Diffusion generation cancelled")
+
         has_cuda = torch.cuda.is_available() if torch is not None else False
-        if self.is_mock or self.pipe is None:
+        if self.pipe is None:
             if not self.is_mock and not bool(os.environ.get("TESTING") or os.environ.get("CI") or not has_cuda):
-                raise RuntimeError("RealisticVisionV51Provider pipe is not loaded on CUDA.")
+                raise RuntimeError("RealisticVisionV51Provider pipe is not loaded on CUDA or missing.")
             mock = MockImageProvider(device=self.device, allow_synthetic_mock=True)
             img, meta = mock.generate(
                 scene=scene,
@@ -990,6 +1211,7 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
                 height=height,
                 num_inference_steps=num_inference_steps,
                 guidance_scale=guidance_scale,
+                cancel_token=cancel_token,
             )
             meta.update({
                 "status": "COMPLETED",
@@ -1018,6 +1240,14 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
             "guidance_scale": guidance_scale,
             "generator": generator,
         }
+
+        if cancel_token is not None:
+            def _step_callback(step: int, timestep: int, *args: Any, **step_kwargs: Any):
+                if cancel_token.is_set():
+                    raise RuntimeError("Diffusion generation cancelled")
+                return step_kwargs.get("callback_kwargs", {})
+            call_kwargs["callback"] = _step_callback
+            call_kwargs["callback_steps"] = 1
 
         if self.ip_adapter_loaded:
             ref_path = get_reference_image_path()
@@ -1065,8 +1295,7 @@ class QwenImage21Provider(ImageGenerationProvider):
         self.text_encoder_device = text_encoder_device
         self.dit_device = dit_device
         self.vae_device = vae_device
-        has_cuda = torch.cuda.is_available() if torch is not None else False
-        self.is_mock = is_mock or (pipe is None and (bool(os.environ.get("TESTING") or os.environ.get("CI")) or not has_cuda))
+        self.is_mock = bool(is_mock)
         self._available = available
         self.model_id = QWEN_MODEL_REPO
         self.dit_filename = QWEN_DIT_FILENAME
@@ -1239,10 +1468,14 @@ class QwenImage21Provider(ImageGenerationProvider):
 
         vram_info = self.get_vram_budget()
 
+        cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
+        if cancel_token and cancel_token.is_set():
+            raise RuntimeError("Diffusion generation cancelled")
+
         has_cuda = torch.cuda.is_available() if torch is not None else False
-        if self.is_mock or self.pipe is None:
+        if self.pipe is None:
             if not self.is_mock and not bool(os.environ.get("TESTING") or os.environ.get("CI") or not has_cuda):
-                raise RuntimeError("QwenImage21Provider pipe is not loaded on CUDA.")
+                raise RuntimeError("QwenImage21Provider pipe is not loaded on CUDA or missing.")
             mock = MockImageProvider(device=self.device, allow_synthetic_mock=True)
             img, meta = mock.generate(
                 scene=scene,
@@ -1253,6 +1486,7 @@ class QwenImage21Provider(ImageGenerationProvider):
                 height=height,
                 num_inference_steps=num_inference_steps,
                 guidance_scale=guidance_scale,
+                cancel_token=cancel_token,
             )
             meta.update({
                 "status": "COMPLETED",
@@ -1293,6 +1527,14 @@ class QwenImage21Provider(ImageGenerationProvider):
             "guidance_scale": guidance_scale,
             "generator": generator,
         }
+        if cancel_token is not None:
+            def _step_callback(step: int, timestep: int, *args: Any, **step_kwargs: Any):
+                if cancel_token.is_set():
+                    raise RuntimeError("Diffusion generation cancelled")
+                return step_kwargs.get("callback_kwargs", {})
+            call_kwargs["callback"] = _step_callback
+            call_kwargs["callback_steps"] = 1
+
         if ref_img is not None:
             call_kwargs["image"] = ref_img
 
@@ -1341,7 +1583,7 @@ def get_image_provider(
 ) -> ImageGenerationProvider:
     """Resolve and return an ImageGenerationProvider according to selection & fallback hierarchy."""
     if provider_name is None:
-        req_provider = os.environ.get("IMAGE_PROVIDER", "auto").strip().lower()
+        req_provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
     else:
         req_provider = provider_name.strip().lower()
 
@@ -1696,10 +1938,14 @@ class ImageRuntime:
         height: int = 768,
         num_inference_steps: int = 26,
         guidance_scale: float = 6.5,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Generate a photorealistic image with capability-token authorization and session-isolated idempotency."""
         req_id = request_id.strip() if request_id.strip() else str(uuid.uuid4())
         sess_id = session_id.strip() or "default"
+        cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
+        if cancel_token and cancel_token.is_set():
+            raise RuntimeError("Diffusion generation cancelled")
 
         # Session-isolated Request-ID Idempotency
         cache_key = f"{sess_id}:{req_id}"
@@ -1708,7 +1954,7 @@ class ImageRuntime:
             if cache_key in self._idempotency_cache:
                 cached = self._idempotency_cache[cache_key]
                 status = cached.get("status")
-                if status == "COMPLETED":
+                if status == ImageJobState.COMPLETED.value:
                     img_id = cached.get("image_id", "")
                     output_file = PRIVATE_GENERATED_DIR / f"{img_id}.webp"
                     if output_file.is_file() and output_file.stat().st_size > 0:
@@ -1722,12 +1968,12 @@ class ImageRuntime:
                     self._idempotency_cache.pop(cache_key, None)
                     if img_id in self._image_registry:
                         self._image_registry.pop(img_id, None)
-                elif status == "GENERATING":
+                elif status in (ImageJobState.RUNNING.value, "GENERATING"):
                     LOGGER.info("Generation already in progress for key: %s", cache_key)
                     return dict(cached)
 
             self._idempotency_cache[cache_key] = {
-                "status": "GENERATING",
+                "status": ImageJobState.RUNNING.value,
                 "request_id": req_id,
                 "session_id": sess_id,
                 "scene": scene,
@@ -1775,14 +2021,19 @@ class ImageRuntime:
                     height=height,
                     num_inference_steps=num_inference_steps,
                     guidance_scale=guidance_scale,
+                    cancel_token=cancel_token,
                 )
                 image.save(output_path, "WEBP", quality=85)
-                provider_tag = provider_meta.get("provider", self.active_provider.provider_name())
+                if not verify_image_output(output_path, min_size=MIN_VALID_IMAGE_SIZE):
+                    raise RuntimeError(f"Output verification failed: {output_path} is invalid, corrupted, or <= 1024 bytes")
+                provider_tag = "mock_runtime" if self.is_mock else provider_meta.get("provider", self.active_provider.provider_name())
                 active_model = provider_meta.get("model", getattr(self.active_provider, "model_id", IMAGE_MODEL_ID))
                 active_id_mode = provider_meta.get("identity_mode", identity_mode)
                 active_drift = provider_meta.get("drift_disclosure", drift_disclosure)
             elif self.is_mock or self.pipe is None:
                 self._generate_mock_image(output_path, scene or "Shruti Selfie")
+                if not verify_image_output(output_path, min_size=MIN_VALID_IMAGE_SIZE):
+                    raise RuntimeError(f"Output verification failed: {output_path} is invalid, corrupted, or <= 1024 bytes")
                 provider_tag = "mock_runtime"
                 active_model = IMAGE_MODEL_ID
                 active_id_mode = identity_mode
@@ -1798,13 +2049,15 @@ class ImageRuntime:
                     num_inference_steps=num_inference_steps,
                     guidance_scale=guidance_scale,
                 )
+                if not verify_image_output(output_path, min_size=MIN_VALID_IMAGE_SIZE):
+                    raise RuntimeError(f"Output verification failed: {output_path} is invalid, corrupted, or <= 1024 bytes")
                 provider_tag = "diffusers_zerogpu"
                 active_model = IMAGE_MODEL_ID
                 active_id_mode = identity_mode
                 active_drift = drift_disclosure
 
             result = {
-                "status": "COMPLETED",
+                "status": ImageJobState.COMPLETED.value,
                 "image_id": image_id,
                 "url": authorized_url,
                 "token": capability_token,
@@ -1847,9 +2100,10 @@ class ImageRuntime:
 
             return result
         except Exception as exc:
+            st = ImageJobState.CANCELLED.value if (cancel_token and cancel_token.is_set()) else ImageJobState.FAILED.value
             with self._lock:
                 self._idempotency_cache[cache_key] = {
-                    "status": "FAILED",
+                    "status": st,
                     "request_id": req_id,
                     "session_id": sess_id,
                     "error": str(exc),
@@ -1918,7 +2172,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
     import torch
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
-    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "qwen")).strip().lower()
+    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "sd15")).strip().lower()
 
     if force_mock or req_provider in ("mock", "mock_runtime"):
         LOGGER.info("CUDA unavailable or IMAGE_MOCK set; initializing offline mock ImageRuntime.")
@@ -1931,8 +2185,8 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
         provider = MockImageProvider(device="cpu", allow_synthetic_mock=True)
         return ImageRuntime(pipe=None, device="cpu", is_mock=True, provider=provider)
 
-    # 1. Primary engine: Qwen-Image-2.1 Uncensored GGUF DiT on CUDA with offloaded text encoder
-    if req_provider in ("qwen", "qwen_image_2.1", "auto"):
+    # 1. Staging engine: Qwen-Image-2.1 Uncensored GGUF DiT on CUDA with offloaded text encoder (staging isolated)
+    if req_provider in ("qwen", "qwen_image_2.1"):
         try:
             qwen_provider = QwenImage21Provider(device=device)
             if qwen_provider.is_available():

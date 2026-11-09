@@ -581,6 +581,7 @@ button:disabled { opacity: 0.55; cursor: default; }
 /* ── Chat body ───────────────────────────────────────────── */
 .chat-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   scrollbar-width: none;        /* Firefox */
   -ms-overflow-style: none;     /* IE / Edge */
@@ -673,7 +674,9 @@ button:disabled { opacity: 0.55; cursor: default; }
 /* ── Messages Stream ─────────────────────────────────────── */
 .message-wrapper {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  flex-shrink: 0;
+  min-width: 0;
   gap: 14px;
   margin-bottom: 20px;
   max-width: 95%;
@@ -716,10 +719,12 @@ button:disabled { opacity: 0.55; cursor: default; }
   display: block;
 }
 
-/* Glowing Capsule Pill Message Bubbles */
+/* Bounded corners keep multiline text inside the glowing message background. */
 .message-bubble {
   position: relative;
-  border-radius: 9999px;
+  border-radius: 24px;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px 28px;
   font-size: 0.96rem;
   line-height: 1.55;
@@ -948,4 +953,339 @@ textarea:focus-visible {
 ::selection {
   background: rgba(244, 114, 182, 0.35);
   color: var(--text-main);
+}
+
+
+/* ================================================================
+   PHOTO GENERATION & MEMORIES GALLERY STYLES
+   ================================================================ */
+
+.chat-header-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.gallery-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.gallery-badge {
+  background: #ff2a85;
+  color: #ffffff;
+  font-size: 0.72rem;
+  padding: 2px 6px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+
+.gallery-badge[hidden] {
+  display: none;
+}
+
+.photo-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 102, 178, 0.4);
+  background: rgba(35, 15, 45, 0.7);
+  color: #ff99cc;
+  font-size: 1.2rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.2s, background 0.2s, box-shadow 0.2s;
+  flex-shrink: 0;
+}
+
+.photo-btn:hover:not(:disabled) {
+  transform: scale(1.08);
+  background: rgba(255, 51, 119, 0.25);
+  box-shadow: 0 0 14px rgba(255, 102, 178, 0.6);
+}
+
+.photo-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.photo-card {
+  position: relative;
+  max-width: 320px;
+  border-radius: 18px;
+  overflow: hidden;
+  margin-top: 10px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4), 0 0 16px rgba(255, 42, 133, 0.3);
+  border: 1.5px solid rgba(255, 102, 178, 0.35);
+  background: rgba(25, 10, 35, 0.9);
+}
+
+.photo-shimmer {
+  width: 270px;
+  height: 320px;
+  background: linear-gradient(90deg, rgba(40, 16, 50, 0.8) 0%, rgba(85, 30, 105, 0.9) 50%, rgba(40, 16, 50, 0.8) 100%);
+  background-size: 200% 100%;
+  animation: shimmer-swipe 1.8s infinite;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #ffb3d9;
+  font-size: 0.9rem;
+  padding: 16px;
+  text-align: center;
+}
+
+@keyframes shimmer-swipe {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.photo-shimmer-spinner {
+  font-size: 2rem;
+  animation: pulse 1.5s infinite;
+}
+
+.photo-img {
+  width: 100%;
+  height: auto;
+  max-height: 400px;
+  object-fit: cover;
+  display: block;
+  cursor: pointer;
+  transition: transform 0.3s ease, filter 0.3s ease;
+}
+
+.photo-img:hover {
+  filter: brightness(1.06);
+}
+
+.photo-card-footer {
+  padding: 10px 14px;
+  font-size: 0.85rem;
+  color: #f7d6e6;
+  background: rgba(20, 8, 28, 0.95);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.photo-view-hint {
+  font-size: 0.75rem;
+  color: #ff80bf;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* Lightbox Modal */
+.lightbox-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.lightbox-modal[hidden] {
+  display: none;
+}
+
+.lightbox-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(10, 4, 15, 0.88);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.lightbox-content {
+  position: relative;
+  z-index: 1001;
+  max-width: 90vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: rgba(25, 10, 35, 0.96);
+  border: 1.5px solid rgba(255, 102, 178, 0.45);
+  box-shadow: 0 0 35px rgba(255, 42, 133, 0.45);
+  border-radius: 20px;
+  overflow: hidden;
+  animation: modal-pop 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes modal-pop {
+  0% { transform: scale(0.92); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.lightbox-image {
+  max-width: 85vw;
+  max-height: 75vh;
+  object-fit: contain;
+  display: block;
+}
+
+.lightbox-close-btn {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(0, 0, 0, 0.65);
+  color: #ffffff;
+  font-size: 1.1rem;
+  cursor: pointer;
+  z-index: 1002;
+  transition: transform 0.2s, background 0.2s;
+}
+
+.lightbox-close-btn:hover {
+  transform: scale(1.1);
+  background: #ff3377;
+}
+
+.lightbox-footer {
+  width: 100%;
+  padding: 12px 18px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: rgba(18, 6, 26, 0.95);
+  border-top: 1px solid rgba(255, 102, 178, 0.2);
+  gap: 12px;
+}
+
+.lightbox-caption {
+  margin: 0;
+  color: #ffe6f2;
+  font-size: 0.9rem;
+}
+
+.lightbox-download-btn {
+  color: #ff99cc;
+  text-decoration: none;
+  font-size: 0.85rem;
+  padding: 6px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 102, 178, 0.4);
+  background: rgba(255, 51, 119, 0.15);
+  transition: background 0.2s, color 0.2s;
+  white-space: nowrap;
+}
+
+.lightbox-download-btn:hover {
+  background: rgba(255, 51, 119, 0.35);
+  color: #ffffff;
+}
+
+/* Memories Gallery Drawer */
+.memories-drawer {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.memories-drawer[hidden] {
+  display: none;
+}
+
+.memories-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(10, 4, 15, 0.6);
+  backdrop-filter: blur(4px);
+}
+
+.memories-panel {
+  position: relative;
+  z-index: 1000;
+  width: 360px;
+  max-width: 85vw;
+  height: 100%;
+  background: rgba(25, 10, 35, 0.96);
+  border-left: 1.5px solid rgba(255, 102, 178, 0.35);
+  box-shadow: -5px 0 25px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  animation: drawer-slide 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes drawer-slide {
+  0% { transform: translateX(100%); }
+  100% { transform: translateX(0); }
+}
+
+.memories-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid rgba(255, 102, 178, 0.25);
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+}
+
+.memories-header h3 {
+  margin: 0;
+  font-size: 1.15rem;
+  color: #ffb3d9;
+}
+
+.memories-close-btn {
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  font-size: 1.3rem;
+  cursor: pointer;
+}
+
+.memories-grid {
+  flex: 1;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 12px;
+  align-content: start;
+}
+
+.memories-thumb {
+  border-radius: 12px;
+  overflow: hidden;
+  aspect-ratio: 3/4;
+  cursor: pointer;
+  border: 1px solid rgba(255, 102, 178, 0.3);
+  transition: transform 0.2s, box-shadow 0.2s;
+  background: #180824;
+}
+
+.memories-thumb:hover {
+  transform: scale(1.04);
+  box-shadow: 0 0 12px rgba(255, 102, 178, 0.6);
+}
+
+.memories-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.memories-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: #b399cc;
+  font-size: 0.9rem;
+  margin-top: 40px;
+  line-height: 1.6;
 }
