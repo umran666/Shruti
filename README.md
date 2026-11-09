@@ -1,142 +1,151 @@
-# Sruthi AI Companion — Frontend UI & Model Connection
-
-This folder contains the complete, production-ready frontend UI for **Sruthi** and a plug-and-play Python backend to connect your AI model.
-
-All mock testing responses have been removed. The chat interface is wired directly to call your backend model via `POST /api/chat`.
-
+---
+title: Shruti Soft Chat
+emoji: "🌸"
+colorFrom: pink
+colorTo: purple
+sdk: gradio
+sdk_version: 6.31.0
+app_file: server.py
+python_version: 3.10.13
+fullWidth: true
+models:
+  - Umranz/Shruti-Soft-2.6b
 ---
 
-## 🚀 Quick Start (Run in 1 Minute)
+# Shruti Soft Chat
 
-### 1. Install Dependencies
-```bash
-pip install -r requirements.txt
+Shruti is a streaming AI companion with a custom browser interface and the native
+merged [Umranz/Shruti-Soft-2.6b](https://huggingface.co/Umranz/Shruti-Soft-2.6b)
+model. Model and tokenizer downloads use revision
+`357f92045a5cef5aa71b875e8f17e64bff37f320`. The loader isolates merged model files
+from adapters, uses Transformers' native LFM2 implementation with
+`trust_remote_code=False`, and loads safetensors in BF16 with SDPA attention.
+
+Try the public [Shruti Soft Chat Space](https://huggingface.co/spaces/Umranz/Shruti-Soft-Chat),
+running on free ZeroGPU hardware (`zero-a10g`). The model weights are available at
+[Umranz/Shruti-Soft-2.6b](https://huggingface.co/Umranz/Shruti-Soft-2.6b).
+This is an experimental companion demo. Replies, self-identification, and model
+provenance answers can be inconsistent; this is not a production readiness claim.
+
+## How it works
+
+`server.py` imports `spaces` before PyTorch or Transformers, loads the model onto
+CUDA during startup, and serves `static/` through `gradio.Server`, which also
+provides FastAPI routes. GPU inference runs inside
+`@spaces.GPU(size="large", duration=60)`. One generation runs at a time; the native
+generation worker is stopped and joined before its model lock is released.
+
+The frontend connects to the same origin using `@gradio/client` 2.7.2. Its named
+Gradio API is `/chat`, with named arguments `message`, `user_name`, and `history`.
+`history` contains previous complete messages alternating between
+`{"role": "user", "content": "..."}` and
+`{"role": "assistant", "content": "..."}`. Each streaming value contains the
+accumulated reply; clients replace the current reply instead of appending each
+value. The former `POST /api/chat` endpoint is not used.
+
+Conversation history stays in the current tab's memory, with at most 50 complete
+user/assistant pairs. It is sent to the server for each generation; there is no
+conversation database. Refreshing or choosing **New Chat** clears it. **Stop**
+cancels the current request and retains any partial reply.
+
+The Visitors box counts total page loads since tracking was enabled, not unique
+people or currently online users. Refreshes, bots, and test visits can count;
+New Chat does not. A private Hugging Face dataset stores the aggregate and up to
+512 recent random page IDs for retry deduplication (older IDs remain in repository
+history). No chat text, names, or IP addresses are stored by this counter.
+The backend uses the Space secret `HF_VISITOR_TOKEN` to update
+`Umranz/Shruti-Soft-Chat-Stats`; the token never enters frontend assets.
+Counts survive Space restarts, update in visible tabs roughly every minute,
+and depend on Hub availability/rate limits. This is a lightweight pilot counter,
+not an abuse-resistant analytics system. Unavailable counts display a dash.
+
+Messages accept up to 500 characters and display names up to 30 characters.
+`chat_core.py` applies the pinned tokenizer's chat template and checks the exact
+serialized token count. It removes the oldest complete turns until input plus
+output fits the 4,096-token budget. Generation reserves 256 new tokens, with
+temperature 0.75, top-p 0.9, and repetition penalty 1.05. The generation deadline
+is 45 seconds within the 60-second GPU allocation request.
+
+Tone adapts automatically between casual, affectionate, playful, and romantic
+conversation using the current user message. Short affirmations can inherit tone
+from up to three recent user turns. A stop request or neutral topic change returns
+to casual. Quotes, code, and assistant messages do not trigger romantic tone.
+This is limited English/Hinglish cue matching rather than general emotion
+recognition. Tone is recomputed from retained history after token-budget trimming;
+there is no global tone state, and New Chat resets it with the conversation.
+Romantic guidance stays non-graphic. Model compliance still requires evaluation.
+
+## Run locally
+
+Real inference requires a compatible NVIDIA GPU and CUDA-enabled PyTorch. A
+CPU-only machine can run isolated tests and the explicit integration fixture.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe server.py
 ```
 
-### 2. Start the Server
-```bash
-python server.py
+Open [localhost:7860](http://localhost:7860). Startup downloads the pinned merged
+model into the Hugging Face cache; it requires network access, several gigabytes
+of disk space, and sufficient GPU memory. `/health` reports model loading and the
+pinned revision. It does not prove that a ZeroGPU allocation succeeds.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
+node tests/frontend-lifecycle.mjs
 ```
 
-### 3. Open in Browser
-Visit [http://localhost:8000](http://localhost:8000).
+For browser/API integration without downloading or running the model:
 
----
-
-## 🧠 Connecting Your AI Model
-
-Open `server.py` and locate the function:
-
-```python
-def generate_model_reply(message: str, user_name: str) -> str:
-    # PLUG YOUR MODEL HERE!
-    ...
+```powershell
+.\.venv\Scripts\python.exe tests/local_server.py
 ```
 
-Here are ready-to-use snippets for common setups:
+This separate fixture deliberately returns test responses and accepts
+`fixture:error` to exercise errors. It is never a production fallback and is
+excluded from deployment. Passing these checks does not establish native model
+quality, CUDA operation, or deployed ZeroGPU behavior. Deployment pins are in
+`requirements.txt`; tests using a different local Torch version must be reported
+separately from the deployed Torch 2.9.1 runtime.
 
-### Option A: Hugging Face Transformers
-```python
-from transformers import pipeline
+## Publish on free ZeroGPU
 
-# Load your model once at top of server.py
-pipe = pipeline("text-generation", model="your-model-name", device="cuda")
+Authenticate locally with `hf auth login` as `Umranz`. Keep credentials in the
+standard Hugging Face credential store. The deployment script checks identity,
+hardware, visibility, and slot usage before any write. Its default is read-only:
 
-def generate_model_reply(message: str, user_name: str) -> str:
-    prompt = f"System: You are Sruthi, a loving and sweet AI companion.\nUser: {message}\nSruthi:"
-    out = pipe(prompt, max_new_tokens=150, temperature=0.7)
-    return out[0]["generated_text"].split("Sruthi:")[-1].strip()
+```powershell
+.\.venv\Scripts\python.exe scripts/deploy.py --check-only
+.\.venv\Scripts\python.exe scripts/deploy.py --publish
 ```
 
-### Option B: Ollama (Local Llama 3, Mistral, Gemma, Phi)
-```python
-import requests
+Publishing creates a missing Space directly with `private=False`,
+`space_sdk="gradio"`, and `space_hardware="zero-a10g"`. An existing target must
+already be public, use Gradio, and request ZeroGPU. The script refuses private,
+paid, CPU, or other hardware and has no fallback to those options. It uploads
+only `server.py`, `inference.py`, `chat_core.py`, `requirements.txt`, `README.md`,
+and frontend assets under `static/`. Tests, credentials, caches, and model weights
+are excluded. It prints the URL, upload commit, and runtime status; source upload
+does not itself mean the build or GPU test passed.
 
-def generate_model_reply(message: str, user_name: str) -> str:
-    res = requests.post("http://localhost:11434/api/generate", json={
-        "model": "llama3",
-        "prompt": f"You are Sruthi, an affectionate AI companion. User ({user_name}): {message}\nSruthi:",
-        "stream": False
-    })
-    return res.json().get("response", "I'm here for you!")
+The script checks the account creation timestamp when available and counts
+ZeroGPU hardware slots. The Hub's creation response is the final eligibility
+check. GPU access uses shared queues and per-user quotas; availability and limits
+can change. See the
+[ZeroGPU documentation](https://huggingface.co/docs/hub/spaces-zerogpu).
+
+The app, source files, and health endpoint are public. Hugging Face sign-in may
+affect available GPU quota; the browser Gradio client handles its authentication.
+No Hugging Face token is embedded in JavaScript. After the build reaches `RUNNING`, verify a native-model streamed
+reply, Stop, New Chat, and quota/allocation errors. Build and runtime diagnostics:
+
+```powershell
+hf spaces logs Umranz/Shruti-Soft-Chat --build
+hf spaces logs Umranz/Shruti-Soft-Chat
 ```
 
-### Option C: Gradio Backend (Gradio Client)
-If your model is running inside a Gradio app or Hugging Face Space:
-```bash
-pip install gradio_client
-```
-```python
-from gradio_client import Client
-
-# Connect to local Gradio or remote Hugging Face Space
-client = Client("http://127.0.0.1:7860/")
-
-def generate_model_reply(message: str, user_name: str) -> str:
-    result = client.predict(message, api_name="/predict")
-    return str(result)
-```
-
-### Option D: OpenAI / Compatible API
-```python
-import openai
-
-client = openai.OpenAI(api_key="YOUR_API_KEY")
-
-def generate_model_reply(message: str, user_name: str) -> str:
-    resp = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[
-            {"role": "system", "content": f"You are Sruthi, a sweet and loving AI companion chatting with {user_name}."},
-            {"role": "user", "content": message}
-        ]
-    )
-    return resp.choices[0].message.content
-```
-
----
-
-## 📡 API Contract
-
-If you want to use your own backend framework (Flask, Django, Express, FastAPI, Go, etc.):
-
-- **Endpoint**: `POST /api/chat`
-- **Request Body**:
-  ```json
-  {
-    "message": "Hello Sruthi!",
-    "user_name": "Alex"
-  }
-  ```
-- **Response Body**:
-  ```json
-  {
-    "reply": "Hello Alex! 💕 How has your day been?"
-  }
-  ```
-
-### Changing Endpoint URL
-If your backend is hosted on a different port or domain (e.g. `http://localhost:5000/chat`), edit line 10 in `app.js`:
-```javascript
-const MODEL_API_ENDPOINT = 'http://localhost:5000/chat';
-```
-
----
-
-## 📁 File Structure
-
-```text
-UI/
-├── index.html                  # Main UI markup (Intro & Chat Screens)
-├── styles.css                  # Responsive styles, glowing neon theme, hidden scrollbars
-├── animations.js               # Ambient particles, heart bursts, message reveal
-├── app.js                      # Screen router & direct model fetch connector
-├── server.py                   # FastAPI server with model integration hook
-├── requirements.txt            # Python dependencies (fastapi, uvicorn)
-├── Shruti.jpeg                 # Bot avatar image
-├── intro_widescreen_4k.jpg     # Intro screen 4K graphic
-├── intro_widescreen.jpg        # Intro screen graphic
-├── chat_neon_bg_4k.jpg         # Chat background
-├── shruti_exact_logo.svg       # Exact vector calligraphy logo
-└── README.md                   # This documentation guide
-```
+See [Space visibility](https://huggingface.co/docs/hub/spaces-overview#space-visibility)
+and [runtime management](https://huggingface.co/docs/huggingface_hub/guides/manage-spaces).

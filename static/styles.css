@@ -443,6 +443,30 @@ body::before {
 }
 
 /* ── Chat Header ─────────────────────────────────────────── */
+.visitor-counter {
+  position: fixed;
+  top: 16px;
+  left: 20px;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 40px);
+  padding: 8px 13px;
+  border: 1px solid rgba(255, 145, 196, 0.65);
+  border-radius: 12px;
+  background: rgba(35, 12, 46, 0.86);
+  color: #ffe0f1;
+  font: 500 12px 'Poppins', sans-serif;
+  backdrop-filter: blur(12px);
+  pointer-events: auto;
+}
+.visitor-counter strong { color: #fff; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  #chat-header { padding-top: 60px; }
+  #menu-reset { top: 62px; }
+  .visitor-counter { top: 10px; left: 16px; }
+}
 .chat-header {
   position: relative;
   z-index: 20;
@@ -463,6 +487,51 @@ body::before {
   justify-content: center;
   gap: 3px;
   text-align: center;
+}
+
+.chat-control {
+  border: 1px solid rgba(255, 145, 196, 0.7);
+  border-radius: 9999px;
+  padding: 8px 15px;
+  min-height: 40px;
+  color: #fff;
+  background: rgba(35, 12, 46, 0.85);
+  font: 500 0.8rem 'Poppins', sans-serif;
+  cursor: pointer;
+}
+
+.chat-control:hover { background: rgba(111, 30, 86, 0.9); }
+.chat-control:focus-visible, #send-btn:focus-visible, #name-btn:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 4px;
+}
+.chat-control[hidden] { display: none; }
+button:disabled { opacity: 0.55; cursor: default; }
+.new-chat-btn { position: absolute; right: 24px; top: 24px; }
+.chat-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  margin: 0 8px 8px;
+}
+#model-status {
+  color: #f5c5e3;
+  font-size: 0.76rem;
+  line-height: 1.5;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#model-status[data-state="error"] { color: #ffd1cd; }
+.message-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 520px) {
+  .chat-header { justify-content: flex-start; padding-left: 18px; padding-right: 115px; }
+  .new-chat-btn { right: 16px; top: 20px; }
+  .chat-header .chat-bot-name { gap: 5px; }
+  .chat-header .shruti-exact-svg { width: 112px; }
+  .chat-header .header-heart { width: 18px; height: 18px; }
 }
 
 .chat-bot-name {

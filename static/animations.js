@@ -113,10 +113,29 @@ function heartBurst(originEl) {
 
 // ── Welcome screen heart burst ──────────────────────────────
 
+const welcomeEffectTimers = new Set();
+const welcomeEffectNodes = new Set();
+
+function cancelWelcomeEffects() {
+  welcomeEffectTimers.forEach(clearTimeout);
+  welcomeEffectTimers.clear();
+  welcomeEffectNodes.forEach(node => node.remove());
+  welcomeEffectNodes.clear();
+}
+
+function welcomeEffectLater(callback, delay) {
+  const timer = setTimeout(() => {
+    welcomeEffectTimers.delete(timer);
+    callback();
+  }, delay);
+  welcomeEffectTimers.add(timer);
+}
+
 function welcomeHeartBurst() {
+  cancelWelcomeEffects();
   const count = 20;
   for (let i = 0; i < count; i++) {
-    setTimeout(() => {
+    welcomeEffectLater(() => {
       const heart = document.createElement('div');
       heart.textContent = ['💕', '💗', '💓', '🩷', '❤️', '🌸'][Math.floor(Math.random() * 6)];
       const x = 10 + Math.random() * 80;
@@ -132,6 +151,7 @@ function welcomeHeartBurst() {
         transition: all 1.2s ease-out;
       `;
       document.body.appendChild(heart);
+      welcomeEffectNodes.add(heart);
 
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -140,7 +160,10 @@ function welcomeHeartBurst() {
         });
       });
 
-      setTimeout(() => heart.remove(), 1300);
+      welcomeEffectLater(() => {
+        heart.remove();
+        welcomeEffectNodes.delete(heart);
+      }, 1300);
     }, i * 80);
   }
 }

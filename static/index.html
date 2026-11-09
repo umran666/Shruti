@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lovey 💕 — Your Adorable AI Companion</title>
+  <title>Shruti 💕 — Your AI Companion</title>
 
   <!-- Favicon -->
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💕</text></svg>" />
@@ -13,9 +13,13 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Quicksand:wght@500;600;700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <aside class="visitor-counter" title="Total page visits since tracking began; refreshes count as new visits, not unique people.">
+    <span>Visitors:</span> <strong id="visitor-count" aria-live="polite">…</strong>
+  </aside>
+  <script src="/static/visitors.js" defer></script>
 
   <!-- ============================================================
        SCREEN 1 — WELCOME (Pixel-Perfect Match with Picture 2)
@@ -29,7 +33,7 @@
     <div class="welcome-stage">
       <div class="welcome-inner">
         <!-- Master Graphic (Enhanced 4K Panoramic Image: Gemini_Generated_Image_x0r3jtx0r3jtx0r3-Picsart-AiImageEnhancer) -->
-        <img src="intro_widescreen_4k.jpg" srcset="intro_widescreen.jpg 2560w, intro_widescreen_4k.jpg 4096w" sizes="100vw" alt="Shruti - Your AI Companion" class="welcome-master-img" />
+        <img src="/static/intro_widescreen_4k.jpg" srcset="/static/intro_widescreen.jpg 2560w, /static/intro_widescreen_4k.jpg 4096w" sizes="100vw" alt="Shruti - Your AI Companion" class="welcome-master-img" />
 
         <!-- Form Overlay Mapped Exactly to the Card's Input and Button -->
         <form id="name-form" autocomplete="off">
@@ -106,30 +110,23 @@
           Your AI Companion
         </span>
       </div>
+      <button id="menu-reset" type="button" class="chat-control new-chat-btn" aria-label="Start a new chat">New Chat</button>
     </header>
 
     <!-- Chat body -->
     <main class="chat-body" id="chat-messages" role="log" aria-live="polite" aria-label="Chat messages">
 
-      <!-- Typing indicator (hidden by default) -->
-      <div id="typing-indicator" role="status" aria-label="Bot is typing">
-        <div class="bot-avatar-dot" aria-hidden="true">
-          <img src="Shruti.jpeg" alt="Sruthi" class="avatar-img" />
-        </div>
-        <div class="typing-bubble">
-          <div class="typing-dot"></div>
-          <div class="typing-dot"></div>
-          <div class="typing-dot"></div>
-        </div>
-      </div>
-
     </main>
 
     <!-- Input bar -->
     <footer class="input-section" role="contentinfo">
+      <div class="chat-status-row">
+        <p id="model-status" role="status" aria-live="polite" aria-atomic="true" data-state="ready">Ready to connect · This chat stays in this tab.</p>
+        <button id="stop-btn" type="button" class="chat-control" hidden disabled aria-label="Stop generating">Stop</button>
+      </div>
       <div class="input-bar" id="input-bar-wrap">
         <div class="input-avatar" aria-hidden="true">
-          <img src="Shruti.jpeg" alt="Sruthi" class="avatar-img" />
+          <img src="/static/Shruti.jpeg" alt="" class="avatar-img" />
         </div>
 
         <textarea
@@ -143,7 +140,7 @@
 
         <div class="input-actions">
           <div class="send-btn-wrap">
-            <button id="send-btn" class="shimmer-btn" aria-label="Send message" title="Send">💕</button>
+            <button id="send-btn" type="button" class="shimmer-btn" aria-label="Send message" title="Send">💕</button>
             <span class="send-sparkle">✦</span>
             <span class="send-sparkle-mini">✨</span>
           </div>
@@ -157,25 +154,8 @@
   <!-- ============================================================
        SCRIPTS  (load order matters)
        ============================================================ -->
-  <script src="animations.js"></script>
-  <script src="app.js"></script>
-
-  <!-- Keyboard nav for topic cards -->
-  <script>
-    document.addEventListener('DOMContentLoaded', () => {
-      document.querySelectorAll('.topic-card').forEach(card => {
-        card.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            card.click();
-          }
-        });
-      });
-      document.getElementById('menu-reset')?.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') document.getElementById('menu-reset').click();
-      });
-    });
-  </script>
+  <script src="/static/animations.js" defer></script>
+  <script src="/static/app.js" defer></script>
 
 </body>
 </html>
