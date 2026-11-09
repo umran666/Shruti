@@ -207,7 +207,7 @@ def build_shruti_prompt(scene_prompt: str) -> str:
     identity_anchor = "candid portrait of a young South Asian woman in her early 20s, pretty Indian face, dark wavy hair, gentle smile"
     style_anchor = "photorealistic, highly detailed, realistic skin texture, soft flattering lighting, high quality lifestyle photography"
     if clean_scene:
-        return f"{clean_scene}, {identity_anchor}, {style_anchor}"
+        return f"({clean_scene}:1.2), {identity_anchor}, {style_anchor}"
     return f"{identity_anchor}, {style_anchor}"
 
 
@@ -220,8 +220,8 @@ def build_shruti_selfie_prompt(scene_prompt: str) -> str:
     identity_anchor = "candid smartphone selfie of a young South Asian woman in her early 20s, pretty Indian face, dark wavy hair, gentle smile"
     selfie_anchor = "close-up framing, direct eye contact, arm extended holding the phone, natural lighting, realistic skin texture, high quality selfie"
     if clean_scene and clean_scene.lower() not in ("candid", "candid smartphone selfie", "selfie"):
-        return f"{clean_scene}, {identity_anchor}, {selfie_anchor}"
-    default_scene = "wearing a casual pastel t-shirt, cozy everyday casual clothing"
+        return f"({clean_scene}:1.2), {identity_anchor}, {selfie_anchor}"
+    default_scene = "(wearing a casual pastel t-shirt, cozy everyday casual clothing:1.2)"
     return f"{default_scene}, {identity_anchor}, {selfie_anchor}"
 
 
@@ -229,7 +229,19 @@ def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str
     """Compose negative prompt combining global quality filter, selfie exclusions, and attire guards."""
     clean_scene = scene.lower() if scene else ""
     is_swimwear = any(k in clean_scene for k in ("bikini", "swimwear", "swimsuit", "monokini", "beach", "pool"))
-    attire_guard = "" if is_swimwear else ", lingerie, underwear, bra, topless, nude, nsfw, revealing clothes"
+    is_bedroom = any(k in clean_scene for k in ("bed", "bedroom", "sheets", "pillow"))
+
+    guards: list[str] = []
+    if not is_swimwear:
+        guards.extend(["lingerie", "underwear", "bra", "topless", "nude", "nsfw", "revealing clothes"])
+    if not is_bedroom:
+        guards.extend(["bed", "bedroom", "headboard"])
+    if "black" in clean_scene:
+        guards.extend(["pink clothes", "pink shirt", "pink top", "pink dress", "gold skirt"])
+    elif "red" in clean_scene:
+        guards.extend(["pink clothes", "pink shirt", "black dress"])
+
+    attire_guard = ", " + ", ".join(guards) if guards else ""
     if is_selfie:
         return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}{attire_guard}"
     return f"{SHRUTI_NEGATIVE_PROMPT}{attire_guard}"
@@ -783,7 +795,8 @@ RESIDUAL_STOPWORDS = {
     "a", "an", "the", "in", "on", "at", "by", "near", "with", "and", "or", "of",
     "to", "for", "from", "her", "my", "she", "wearing", "is", "are", "taking", "over", "under",
     "photo", "picture", "pic", "selfie", "selfies", "portrait", "portraits", "me", "you", "your",
-    "sitting", "standing",
+    "sitting", "standing", "yep", "yes", "sure", "ok", "okay", "please", "can", "could", "would",
+    "take", "send", "generate", "show", "give", "make",
 }
 
 
@@ -1265,7 +1278,8 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
             ref_path = get_reference_image_path()
             if ref_path and ref_path.is_file():
                 ref_img = Image.open(ref_path).convert("RGB")
-                call_kwargs["ip_adapter_image"] = ref_img
+                rw, rh = ref_img.size
+                call_kwargs["ip_adapter_image"] = ref_img.crop((0, 0, rw, int(rh * 0.74)))
 
         with torch.inference_mode():
             output = self.pipe(**call_kwargs)
@@ -2168,7 +2182,8 @@ class ImageRuntime:
                 from PIL import Image
 
                 ref_img = Image.open(ref_path).convert("RGB")
-                call_kwargs["ip_adapter_image"] = ref_img
+                rw, rh = ref_img.size
+                call_kwargs["ip_adapter_image"] = ref_img.crop((0, 0, rw, int(rh * 0.74)))
 
         with torch.inference_mode():
             output = self.pipe(**call_kwargs)
@@ -2265,7 +2280,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
                     subfolder="models",
                     weight_name="ip-adapter-plus-face_sd15.safetensors",
                 )
-                scale = float(os.environ.get("IP_ADAPTER_SCALE", "0.48"))
+                scale = float(os.environ.get("IP_ADAPTER_SCALE", "0.38"))
                 pipe.set_ip_adapter_scale(scale)
                 runtime.ip_adapter_loaded = True
                 sd15_provider.ip_adapter_loaded = True
