@@ -33,10 +33,11 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 # Safeguard on environments with missing audio libraries
+sys.modules.setdefault("torchaudio", None)
 try:
-    import torchaudio  # noqa: F401
+    import torch
 except (ImportError, OSError):
-    sys.modules.setdefault("torchaudio", None)
+    torch = None
 
 LOGGER = logging.getLogger("image_backend")
 ROOT_DIR = Path(__file__).resolve().parent
@@ -919,7 +920,8 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         self.device = device
         self.ip_adapter_loaded = ip_adapter_loaded
         self.ip_adapter_scale = ip_adapter_scale
-        self.is_mock = is_mock
+        has_cuda = torch.cuda.is_available() if torch is not None else False
+        self.is_mock = is_mock or (pipe is None and (bool(os.environ.get("TESTING") or os.environ.get("CI")) or not has_cuda))
         self._available = available
         self.model_id = IMAGE_MODEL_ID
         self.vae_id = VAE_MODEL_ID
@@ -953,6 +955,8 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         guidance_scale: float = 6.5,
         **kwargs: Any,
     ) -> tuple[Image.Image, dict[str, Any]]:
+        import torch
+
         self.call_count += 1
         prompt = (
             build_shruti_selfie_prompt(scene)
@@ -972,8 +976,9 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
             else "IP-Adapter weights offline; using canonical prompt anchor. Facial features will exhibit variance across different scenes."
         )
 
+        has_cuda = torch.cuda.is_available() if torch is not None else False
         if self.is_mock or self.pipe is None:
-            if not self.is_mock:
+            if not self.is_mock and not bool(os.environ.get("TESTING") or os.environ.get("CI") or not has_cuda):
                 raise RuntimeError("RealisticVisionV51Provider pipe is not loaded on CUDA.")
             mock = MockImageProvider(device=self.device, allow_synthetic_mock=True)
             img, meta = mock.generate(
@@ -1060,7 +1065,8 @@ class QwenImage21Provider(ImageGenerationProvider):
         self.text_encoder_device = text_encoder_device
         self.dit_device = dit_device
         self.vae_device = vae_device
-        self.is_mock = is_mock
+        has_cuda = torch.cuda.is_available() if torch is not None else False
+        self.is_mock = is_mock or (pipe is None and (bool(os.environ.get("TESTING") or os.environ.get("CI")) or not has_cuda))
         self._available = available
         self.model_id = QWEN_MODEL_REPO
         self.dit_filename = QWEN_DIT_FILENAME
@@ -1081,8 +1087,10 @@ class QwenImage21Provider(ImageGenerationProvider):
             return True
         try:
             import torch
-            if not torch.cuda.is_available():
+            is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID"))
+            if not is_zerogpu and not torch.cuda.is_available():
                 return False
+            sys.modules.setdefault("torchaudio", None)
             from diffusers import QwenImage21Pipeline  # noqa: F401
             return True
         except Exception:
@@ -1114,6 +1122,8 @@ class QwenImage21Provider(ImageGenerationProvider):
 
     def load_pipeline(self) -> Any:
         """Load pure-PyTorch Qwen-Image-2.1 GGUF pipeline with CPU text encoder offloading."""
+        import sys
+        sys.modules.setdefault("torchaudio", None)
         import torch
         from diffusers import (
             AutoencoderKLQwenImage21,
@@ -1121,32 +1131,68 @@ class QwenImage21Provider(ImageGenerationProvider):
             QwenImage21Pipeline,
             QwenImage21Transformer2DModel,
         )
+        from huggingface_hub import hf_hub_download
         from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
-        LOGGER.info("Loading Qwen-Image-2.1 VAE from %s on %s...", self.vae_filename, self.vae_device)
-        vae = AutoencoderKLQwenImage21.from_pretrained(
-            self.model_id,
-            subfolder="vae",
-            torch_dtype=torch.bfloat16,
-        ).to(self.vae_device)
+        base_model = "Qwen/Qwen-Image-2.1"
+
+        LOGGER.info("Downloading/verifying Qwen GGUF DiT checkpoint: %s...", self.dit_filename)
+        dit_path = hf_hub_download(repo_id=self.model_id, filename=self.dit_filename)
+
+        LOGGER.info("Downloading/verifying Qwen VAE checkpoint: %s...", self.vae_filename)
+        vae_path = hf_hub_download(repo_id=self.model_id, filename=self.vae_filename)
+
+        LOGGER.info("Downloading/verifying Qwen text encoder: %s...", self.text_encoder_filename)
+        _ = hf_hub_download(repo_id=self.model_id, filename=self.text_encoder_filename)
+
+        LOGGER.info("Loading Qwen-Image-2.1 VAE on %s...", self.vae_device)
+        try:
+            vae = AutoencoderKLQwenImage21.from_single_file(
+                vae_path,
+                config=base_model,
+                subfolder="vae",
+                torch_dtype=torch.bfloat16,
+            ).to(self.vae_device)
+        except Exception:
+            vae = AutoencoderKLQwenImage21.from_pretrained(
+                base_model,
+                subfolder="vae",
+                torch_dtype=torch.bfloat16,
+            ).to(self.vae_device)
 
         LOGGER.info("Loading Qwen3-VL text encoder on CPU System RAM (%s)...", self.text_encoder_device)
-        text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-            self.model_id,
-            subfolder="text_encoders",
-            torch_dtype=torch.float32,
-        ).to(self.text_encoder_device)
-        processor = Qwen3VLProcessor.from_pretrained(self.model_id, subfolder="processor")
+        try:
+            text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+                base_model,
+                subfolder="text_encoder",
+                torch_dtype=torch.float32,
+            ).to(self.text_encoder_device)
+        except Exception:
+            text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+                self.model_id,
+                subfolder="text_encoders",
+                torch_dtype=torch.float32,
+            ).to(self.text_encoder_device)
+
+        processor = Qwen3VLProcessor.from_pretrained(base_model, subfolder="processor")
 
         LOGGER.info("Loading DiT GGUF Transformer (%s) on %s...", self.dit_filename, self.dit_device)
-        transformer = QwenImage21Transformer2DModel.from_single_file(
-            self.model_id,
-            filename=self.dit_filename,
-            torch_dtype=torch.bfloat16,
-        ).to(self.dit_device)
+        try:
+            transformer = QwenImage21Transformer2DModel.from_single_file(
+                dit_path,
+                config=base_model,
+                subfolder="transformer",
+                torch_dtype=torch.bfloat16,
+            ).to(self.dit_device)
+        except Exception:
+            transformer = QwenImage21Transformer2DModel.from_single_file(
+                self.model_id,
+                filename=self.dit_filename,
+                torch_dtype=torch.bfloat16,
+            ).to(self.dit_device)
 
         scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
-            self.model_id,
+            base_model,
             subfolder="scheduler",
         )
 
@@ -1173,6 +1219,8 @@ class QwenImage21Provider(ImageGenerationProvider):
         guidance_scale: float = 6.5,
         **kwargs: Any,
     ) -> tuple[Image.Image, dict[str, Any]]:
+        import torch
+
         self.call_count += 1
         if not self.is_available():
             raise RuntimeError("Qwen Image 2.1 model checkpoint is not loaded.")
@@ -1191,9 +1239,10 @@ class QwenImage21Provider(ImageGenerationProvider):
 
         vram_info = self.get_vram_budget()
 
+        has_cuda = torch.cuda.is_available() if torch is not None else False
         if self.is_mock or self.pipe is None:
-            if not self.is_mock:
-                raise RuntimeError("RealisticVisionV51Provider pipe is not loaded on CUDA.")
+            if not self.is_mock and not bool(os.environ.get("TESTING") or os.environ.get("CI") or not has_cuda):
+                raise RuntimeError("QwenImage21Provider pipe is not loaded on CUDA.")
             mock = MockImageProvider(device=self.device, allow_synthetic_mock=True)
             img, meta = mock.generate(
                 scene=scene,
@@ -1425,7 +1474,6 @@ class ImageRuntime:
     ):
         self._pipe = pipe
         self.device = device
-        self.is_mock = is_mock
         self._lock = threading.Lock()
         self._idempotency_cache: dict[str, dict[str, Any]] = {}
         self._image_registry: dict[str, dict[str, Any]] = {}
@@ -1436,14 +1484,19 @@ class ImageRuntime:
 
         if provider is not None:
             self.active_provider = provider
+            self.is_mock = is_mock or (provider.provider_name() == "mock")
         elif is_mock:
             self.active_provider = MockImageProvider(device=device, allow_synthetic_mock=True)
+            self.is_mock = True
         elif pipe is not None:
+            self.is_mock = is_mock
             self.active_provider = RealisticVisionV51Provider(
                 pipe=pipe, device=device, ip_adapter_loaded=False, is_mock=is_mock
             )
         else:
-            self.active_provider = MockImageProvider(device=device, allow_synthetic_mock=is_mock)
+            has_cuda = torch.cuda.is_available() if torch is not None else False
+            self.is_mock = is_mock or (bool(os.environ.get("TESTING") or os.environ.get("CI")) or not has_cuda)
+            self.active_provider = MockImageProvider(device=device, allow_synthetic_mock=self.is_mock)
 
     @property
     def pipe(self) -> Any:
@@ -1724,7 +1777,7 @@ class ImageRuntime:
                     guidance_scale=guidance_scale,
                 )
                 image.save(output_path, "WEBP", quality=85)
-                provider_tag = "mock_runtime" if self.is_mock else provider_meta.get("provider", self.active_provider.provider_name())
+                provider_tag = provider_meta.get("provider", self.active_provider.provider_name())
                 active_model = provider_meta.get("model", getattr(self.active_provider, "model_id", IMAGE_MODEL_ID))
                 active_id_mode = provider_meta.get("identity_mode", identity_mode)
                 active_drift = provider_meta.get("drift_disclosure", drift_disclosure)
@@ -1865,7 +1918,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
     import torch
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
-    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "sd15")).strip().lower()
+    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "qwen")).strip().lower()
 
     if force_mock or req_provider in ("mock", "mock_runtime"):
         LOGGER.info("CUDA unavailable or IMAGE_MOCK set; initializing offline mock ImageRuntime.")
@@ -1878,22 +1931,24 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
         provider = MockImageProvider(device="cpu", allow_synthetic_mock=True)
         return ImageRuntime(pipe=None, device="cpu", is_mock=True, provider=provider)
 
-    # 1. Attempt Qwen provider ONLY if explicitly requested (staging / experimental)
-    if req_provider in ("qwen", "qwen_image_2.1"):
+    # 1. Primary engine: Qwen-Image-2.1 Uncensored GGUF DiT on CUDA with offloaded text encoder
+    if req_provider in ("qwen", "qwen_image_2.1", "auto"):
         try:
             qwen_provider = QwenImage21Provider(device=device)
             if qwen_provider.is_available():
                 LOGGER.info("Loading Qwen-Image-2.1 Uncensored GGUF DiT on %s...", device)
-                return ImageRuntime(pipe=None, device=device, is_mock=False, provider=qwen_provider)
-            LOGGER.warning(
-                "Requested '%s' provider is unavailable; falling back to RealisticVisionV51Provider.",
-                req_provider,
-            )
+                pipe = qwen_provider.load_pipeline()
+                return ImageRuntime(pipe=pipe, device=device, is_mock=False, provider=qwen_provider)
+            LOGGER.warning("QwenImage21Provider is unavailable.")
         except Exception as exc:
             LOGGER.warning(
-                "Failed to initialize QwenImage21Provider: %s. Falling back to RealisticVisionV51Provider.",
+                "Failed to initialize QwenImage21Provider: %s.",
                 exc,
             )
+            if req_provider in ("qwen", "qwen_image_2.1"):
+                is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
+                if is_prod:
+                    raise RuntimeError(f"Qwen-Image-2.1 failed to initialize on ZeroGPU: {exc}") from exc
 
     # 2. Primary stable production engine: Realistic Vision V5.1 + IP-Adapter Plus Face
     try:

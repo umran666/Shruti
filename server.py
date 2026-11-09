@@ -338,7 +338,7 @@ if __name__ == "__main__":
     configure_logging()
     # Official ZeroGPU preloading: place both models eagerly on CUDA at startup
     runtime = load_runtime()
-    image_runtime = load_image_runtime()
+    image_runtime = load_image_runtime(provider_name="qwen")
     app = create_app(engine=runtime, image_service=image_runtime)
     app.launch(
         server_name="0.0.0.0", server_port=7860, share=False,
