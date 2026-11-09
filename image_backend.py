@@ -226,14 +226,8 @@ def build_shruti_selfie_prompt(scene_prompt: str) -> str:
 
 
 def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
-    """Compose negative prompt: strictly blocks explicit nudity while allowing romantic, bedroom, and swimwear scenes."""
+    """Compose negative prompt combining quality filters, selfie exclusions, and color guards."""
     clean_scene = scene.lower() if scene else ""
-
-    # Strictly ban nudity across all generations while preserving romantic, bedroom, lingerie, and swimwear aesthetics:
-    nudity_guards = [
-        "nude", "nudity", "naked", "topless", "bare breasts", "exposed nipples", "areola",
-        "genitals", "nsfw nudity", "porn", "explicit nudity"
-    ]
 
     # Color isolation guards: prevent reference image pink top from bleeding into requested colors
     color_guards: list[str] = []
@@ -242,7 +236,7 @@ def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str
     elif "red" in clean_scene:
         color_guards.extend(["pink clothes", "pink shirt", "black dress"])
 
-    extra_guards = ", " + ", ".join(nudity_guards + color_guards)
+    extra_guards = (", " + ", ".join(color_guards)) if color_guards else ""
     if is_selfie:
         return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}{extra_guards}"
     return f"{SHRUTI_NEGATIVE_PROMPT}{extra_guards}"
