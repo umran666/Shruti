@@ -323,6 +323,10 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
     const avatar = document.createElement('div');
     avatar.classList.add('bot-avatar-dot');
     avatar.setAttribute('aria-hidden', 'true');
+    const lastMsg = chatMessages.lastElementChild;
+    if (lastMsg && lastMsg.classList && lastMsg.classList.contains('bot-wrapper')) {
+      avatar.classList.add('avatar-grouped');
+    }
     const avatarImg = document.createElement('img');
     avatarImg.src = '/static/Shruti.jpeg';
     avatarImg.alt = '';

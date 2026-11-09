@@ -719,6 +719,23 @@ button:disabled { opacity: 0.55; cursor: default; }
   display: block;
 }
 
+/* Consecutive assistant messages share one avatar; subsequent avatars become invisible spacers to prevent duplicate logos */
+.bot-wrapper + .bot-wrapper .bot-avatar-dot,
+.bot-avatar-dot.avatar-grouped {
+  visibility: hidden;
+  box-shadow: none;
+  border-color: transparent;
+  background: transparent;
+}
+
+.bot-wrapper + .bot-wrapper {
+  margin-top: -6px;
+}
+
+.bot-wrapper + .bot-wrapper .photo-card {
+  margin-top: 0;
+}
+
 /* Bounded corners keep multiline text inside the glowing message background. */
 .message-bubble {
   position: relative;
