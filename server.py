@@ -379,10 +379,11 @@ def create_app(
                 kw.update(kwargs)
             return image_runner(**{k: v for k, v in kw.items() if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())})
         is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true" or os.environ.get("SPACES_ZERO_GPU"))
+        gpu_kwargs = {k: v for k, v in kwargs.items() if k not in ("cancel_token", "cancellation_token", "cancel_event") and not isinstance(v, (threading.Event, asyncio.Event, asyncio.Lock))}
         if is_prod:
-            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs)
+            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **gpu_kwargs)
         if image_runtime is not None and not getattr(image_runtime, "is_mock", False):
-            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs)
+            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **gpu_kwargs)
         if hasattr(image_backend, "generate"):
             if is_prod and getattr(image_backend, "is_mock", False):
                 raise RuntimeError("Image generation is currently unavailable. Mock generation is disabled in production.")
