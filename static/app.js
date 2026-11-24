@@ -254,7 +254,7 @@ function classifyUserImageIntent(message, history = null) {
   }
 
   const hindiSelfie = /\b(?:apni|apna|tumhari|teri) (?:photo|pic|picture|selfie|tasveer|tasvir)\b|\b(?:ek )?(?:selfie|photo|pic|tasveer) (?:bhejo|bhej|bhejiye|dikhao|send karo|share karo|de do|do|dedo)\b|\bmujhe (?:tumhari|apni) (?:photo|pic|selfie) (?:chahiye|dekhni)\b|\b(?:apni|apna) (?:photo|pic|selfie) (?:dikhao|send karo|bhejo|de do|do)\b|\bek (?:selfie|photo|pic)\b/i;
-  const englishSelfie = /\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:a |your |ur )?(?:photo|selfie|picture|pic|snap|photograph)\b|\b(?:can i see|let me see|wanna see|want to see) (?:a |your |ur )?(?:photo|selfie|picture|pic|face)\b|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b|\b(?:(?:a|an|one|your|ur|the) )?(?:photo|selfie|picture|pic|snap|photograph) of (?:you|yourself|urself|shruti)\b|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b|\b(?:selfie|photo|pic) (?:please|plz|pls)\b/i;
+  const englishSelfie = /\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:a |your |ur )?(?:photo|selfie|picture|pic|snap|photograph)\b|\b(?:can i see|let me see|wanna see|want to see) (?:a |your |ur )?(?:photo|selfie|picture|pic|face|dress|saree|outfit|clothes)\b|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b|\b(?:(?:a|an|one|your|ur|the) )?(?:photo|selfie|picture|pic|snap|photograph) of (?:you|yourself|urself|shruti)\b|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b|\b(?:selfie|photo|pic) (?:please|plz|pls)\b/i;
 
   if (englishSelfie.test(text) || hindiSelfie.test(text)) {
     return { is_explicit: true, scene: 'candid smartphone selfie', is_selfie: true };
@@ -292,14 +292,26 @@ function finishTurn(turn, keepPartial = false) {
 
     // Strict on-demand image generation rule:
     // Images are generated ONLY when the user explicitly requests one.
-    // Zero unsolicited, autonomous, romantic, or speculative generation.
-    // The user's explicit request is strictly authoritative over any hallucinated LLM [PHOTO: ...] tag.
-    if (userIntent.is_explicit && !keepPartial) {
-      const photoScene = userIntent.scene || (userIntent.is_selfie ? 'candid smartphone selfie' : 'candid portrait');
+    let isPhotoRequested = userIntent.is_explicit;
+    let photoScene = userIntent.scene;
+    let isSelfie = userIntent.is_selfie;
+
+    // Harmonize with server's instant companion acknowledgement if client regex missed
+    if (!isPhotoRequested && /taking (?:that photo|a (?:sweet )?selfie|a photo)/i.test(turn.reply)) {
+      isPhotoRequested = true;
+      isSelfie = /selfie/i.test(turn.reply) || /selfie/i.test(turn.message);
+      const matchScene = /taking that photo\s+(?:in\s+|at\s+|under\s+)?([^.]+?)\s+for you/i.exec(turn.reply);
+      if (matchScene && matchScene[1]) {
+        photoScene = matchScene[1].trim();
+      }
+    }
+
+    if (isPhotoRequested && !keepPartial) {
+      const resolvedScene = photoScene || (isSelfie ? 'candid smartphone selfie' : 'candid portrait');
       const requestId = turn.requestId || ((typeof crypto !== 'undefined' && crypto.randomUUID)
         ? crypto.randomUUID()
         : (`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`));
-      void addPhotoMessage(photoScene, requestId, userIntent.is_selfie);
+      void addPhotoMessage(resolvedScene, requestId, isSelfie);
     }
   } else {
     removeTurn(turn);

@@ -795,6 +795,7 @@ RESIDUAL_STOPWORDS = {
     "apni", "apna", "apne", "bhejo", "bhejna", "dikhao", "dikhana", "na", "dedo", "de", "do",
     "karo", "karna", "chahiye", "ek", "meri", "mera", "mere", "tumhari", "teri", "humein", "mujhe",
     "tasveer", "tasvir",
+    "i", "im", "i'm", "want", "wanna", "see", "wish", "love", "like", "need", "let", "tell", "look", "looking", "have", "had", "got", "get",
 }
 
 
@@ -2218,16 +2219,12 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
                 LOGGER.info("Loading Qwen-Image-2.1 Uncensored GGUF DiT on %s...", device)
                 pipe = qwen_provider.load_pipeline()
                 return ImageRuntime(pipe=pipe, device=device, is_mock=False, provider=qwen_provider)
-            LOGGER.warning("QwenImage21Provider is unavailable.")
+            LOGGER.warning("QwenImage21Provider is unavailable; falling back to Realistic Vision V5.1.")
         except Exception as exc:
             LOGGER.warning(
-                "Failed to initialize QwenImage21Provider: %s.",
+                "Failed to initialize QwenImage21Provider: %s. Falling back to Realistic Vision V5.1.",
                 exc,
             )
-            if req_provider in ("qwen", "qwen_image_2.1"):
-                is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
-                if is_prod:
-                    raise RuntimeError(f"Qwen-Image-2.1 failed to initialize on ZeroGPU: {exc}") from exc
 
     # 2. Primary stable production engine: Realistic Vision V5.1 + IP-Adapter Plus Face
     try:
