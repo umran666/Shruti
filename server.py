@@ -470,13 +470,16 @@ def create_app(
         is_explicit = intent_res.is_explicit
         overridden = False
 
-        if is_explicit and engine is None and runner is None:
+        if is_explicit:
             if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
+                scene_desc = intent_res.scene
+                if not scene_desc.startswith("in ") and not scene_desc.startswith("under ") and not scene_desc.startswith("wearing "):
+                    scene_desc = f"in {scene_desc}"
+                yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
             elif intent_res.is_selfie:
-                yield "I'd love to! Taking a sweet selfie for you right now... ✨"
+                yield "I'd love to! Taking a sweet selfie for you right now... 📸✨"
             else:
-                yield "I'd love to! Snapping a photo for you right now... 📸💕"
+                yield "I'd love to! Snapping a photo for you right now... 📸✨"
             return
 
         yielded_any = False
@@ -641,10 +644,18 @@ if __name__ == "__main__":
     # Decoupled startup: load conversational LLM first
     runtime = load_runtime()
 
-    # Non-blocking image runtime initialization defaulting to sd15
-    provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
+    # Preload CPU ONNX intent classifier (Umranz/intent-classifier)
     try:
-        LOGGER.info("Preloading image runtime with provider '%s'...", provider)
+        from chat_core import get_intent_classifier
+        LOGGER.info("Preloading CPU ONNXIntentClassifier (Umranz/intent-classifier)...")
+        get_intent_classifier().initialize()
+    except Exception as exc:
+        LOGGER.warning("ONNXIntentClassifier preload notice: %s", exc)
+
+    # Primary image runtime initialization defaulting to Qwen-Image-2.1 GGUF DiT
+    provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
+    try:
+        LOGGER.info("Preloading image runtime with primary provider '%s'...", provider)
         image_runtime = load_image_runtime(provider_name=provider)
     except Exception as err:
         LOGGER.warning(

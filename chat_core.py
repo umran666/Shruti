@@ -148,7 +148,7 @@ class ONNXIntentClassifier:
             return "TEXT_CHAT", 1.0
 
         lower = clean_text.lower()
-        if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower):
+        if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower) or _BOUNDARY.search(lower):
             return "TEXT_CHAT", 0.99
 
         if not self._initialized:
@@ -284,8 +284,8 @@ _ENGLISH_EXPLICIT_SELFIE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_SCENE_REQUEST = re.compile(
-    r"\b(?:(?:show me|send me|take|share|give me) )?(?:a )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)"
-    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)"
+    r"\b(?:(?:show me|send me|take|share|give me) )?(?:a )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|with|wearing|drinking|eating|doing) .+)"
+    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|with|wearing|drinking|eating|doing) .+)"
     r"|\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)",
     re.IGNORECASE,
 )
@@ -330,8 +330,8 @@ def classify_image_intent(
     text = _QUOTED.sub(" ", unicodedata.normalize("NFKC", clean)).casefold()
     text = " ".join(text.replace("’", "'").split())
 
-    # Fast-path explicit negations
-    if _PHOTO_NEGATIVE.search(text) or _HINDI_NEGATIVE.search(text):
+    # Fast-path explicit negations and boundary directives
+    if _PHOTO_NEGATIVE.search(text) or _HINDI_NEGATIVE.search(text) or _BOUNDARY.search(text):
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
     # Check for follow-up requests referencing an earlier photo turn
@@ -368,6 +368,19 @@ def classify_image_intent(
     label, conf = classifier.classify(clean)
 
     if label == "IMAGE_GENERATION":
+        scene_match = _EXPLICIT_SCENE_REQUEST.search(text)
+        if scene_match:
+            scene = (
+                scene_match.group(1)
+                or scene_match.group(2)
+                or scene_match.group(3)
+                or ""
+            ).strip().rstrip(".?! ")
+            matched_str = scene_match.group(0).lower()
+            is_selfie = "selfie" in matched_str
+            intent = ImageIntent.EXPLICIT_SELFIE if is_selfie else ImageIntent.EXPLICIT_SCENE
+            return IntentResult(intent, scene, True, is_selfie=is_selfie)
+
         try:
             from image_backend import parse_structured_scene
 

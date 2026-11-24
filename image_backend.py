@@ -1604,7 +1604,7 @@ def get_image_provider(
 ) -> ImageGenerationProvider:
     """Resolve and return an ImageGenerationProvider according to selection & fallback hierarchy."""
     if provider_name is None:
-        req_provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
+        req_provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
     else:
         req_provider = provider_name.strip().lower()
 
@@ -2194,7 +2194,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
     import torch
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
-    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "sd15")).strip().lower()
+    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "qwen")).strip().lower()
 
     if force_mock or req_provider in ("mock", "mock_runtime"):
         LOGGER.info("CUDA unavailable or IMAGE_MOCK set; initializing offline mock ImageRuntime.")
