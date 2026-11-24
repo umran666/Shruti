@@ -2198,7 +2198,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
     import torch
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
-    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "qwen")).strip().lower()
+    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "realistic_vision")).strip().lower()
 
     if force_mock or req_provider in ("mock", "mock_runtime"):
         LOGGER.info("CUDA unavailable or IMAGE_MOCK set; initializing offline mock ImageRuntime.")

@@ -11,7 +11,6 @@ fullWidth: true
 models:
   - Umranz/Shruti-Soft-2.6b
   - SG161222/Realistic_Vision_V5.1_noVAE
-  - KasugaiSakura/Qwen-Image-2.1-Uncensored-Abenzerps-GGUF
 ---
 
 # Shruti Soft Chat

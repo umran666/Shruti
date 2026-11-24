@@ -117,7 +117,7 @@ def generate_on_gpu(message: str, user_name: str, history: list[dict[str, str]])
 def generate_image_on_gpu(scene: str, user_name: str, request_id: str = "", is_selfie: bool = True, session_id: str = "", **kwargs: Any):
     global image_runtime
     if image_runtime is None:
-        provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
+        provider = os.environ.get("IMAGE_PROVIDER", "realistic_vision").strip().lower()
         try:
             image_runtime = load_image_runtime(provider_name=provider)
         except Exception as err:
