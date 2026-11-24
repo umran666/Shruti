@@ -409,10 +409,10 @@ def classify_image_intent(
                 parts.append(f"in {struct.location}")
             if struct.lighting:
                 parts.append(f"under {struct.lighting}")
-            if struct.residual_attributes:
+            if struct.residual_attributes and (struct.outfit or struct.location):
                 parts.append(struct.residual_attributes)
             scene = " ".join(parts).strip()
-            if not scene:
+            if not scene or (is_selfie and not struct.outfit and not struct.location):
                 scene = "candid smartphone selfie" if is_selfie else "candid portrait"
             return IntentResult(intent, scene, True, is_selfie=is_selfie)
         except Exception:
