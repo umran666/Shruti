@@ -95,6 +95,121 @@ class IntentResult:
     is_selfie: bool = True
 
 
+class ONNXIntentClassifier:
+    """CPU-only ONNX intent classifier powered by Umranz/intent-classifier."""
+
+    MODEL_REPO = "Umranz/intent-classifier"
+    ID2LABEL = {0: "TEXT_CHAT", 1: "IMAGE_GENERATION"}
+
+    def __init__(self, model_repo: str = MODEL_REPO):
+        self.model_repo = model_repo
+        self._session = None
+        self._tokenizer = None
+        self._initialized = False
+        self._init_error = None
+
+    def initialize(self) -> bool:
+        """Download model and tokenizer and initialize onnxruntime session on CPU."""
+        if self._initialized:
+            return True
+        try:
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+            from huggingface_hub import hf_hub_download
+
+            # model.onnx requires external tensor data in model.onnx.data
+            hf_hub_download(self.model_repo, "model.onnx.data")
+            model_path = hf_hub_download(self.model_repo, "model.onnx")
+            tokenizer_path = hf_hub_download(self.model_repo, "tokenizer.json")
+
+            sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = 2
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+            self._tokenizer = Tokenizer.from_file(tokenizer_path)
+            self._session = ort.InferenceSession(
+                model_path,
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+            self._initialized = True
+            self._init_error = None
+            return True
+        except Exception as exc:
+            self._initialized = False
+            self._init_error = str(exc)
+            return False
+
+    def classify(self, text: str) -> tuple[str, float]:
+        """Classify user text into ('TEXT_CHAT', conf) or ('IMAGE_GENERATION', conf)."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return "TEXT_CHAT", 1.0
+
+        lower = clean_text.lower()
+        if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower):
+            return "TEXT_CHAT", 0.99
+
+        if not self._initialized:
+            if not self.initialize():
+                return self._fallback_classify(text)
+
+        try:
+            import numpy as np
+
+            encoding = self._tokenizer.encode(clean_text)
+            input_ids = np.array([encoding.ids], dtype=np.int64)
+            attention_mask = np.array([encoding.attention_mask], dtype=np.int64)
+
+            outputs = self._session.run(
+                None,
+                {"input_ids": input_ids, "attention_mask": attention_mask},
+            )
+            logits = outputs[0][0]
+            exp = np.exp(logits - np.max(logits))
+            probs = exp / np.sum(exp)
+            pred_idx = int(np.argmax(probs))
+            conf = float(probs[pred_idx])
+            label = self.ID2LABEL.get(pred_idx, "TEXT_CHAT")
+            return label, conf
+        except Exception:
+            return self._fallback_classify(text)
+
+    def _fallback_classify(self, text: str) -> tuple[str, float]:
+        """Rule-based fallback if ONNX session fails or is unavailable."""
+        clean = (text or "").strip()
+        if not clean:
+            return "TEXT_CHAT", 1.0
+        if _CMD_SELFIE.match(clean) or _CMD_IMAGINE.match(clean):
+            return "IMAGE_GENERATION", 1.0
+
+        lower = clean.lower()
+        if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower):
+            return "TEXT_CHAT", 0.95
+
+        if (
+            _ENGLISH_EXPLICIT_SELFIE.search(lower)
+            or _HINDI_EXPLICIT_SELFIE.search(lower)
+            or _ENGLISH_EXPLICIT_PORTRAIT.search(lower)
+            or _EXPLICIT_SCENE_REQUEST.search(lower)
+        ):
+            return "IMAGE_GENERATION", 0.95
+
+        return "TEXT_CHAT", 0.90
+
+
+_GLOBAL_INTENT_CLASSIFIER: ONNXIntentClassifier | None = None
+
+
+def get_intent_classifier() -> ONNXIntentClassifier:
+    """Singleton getter for the CPU ONNXIntentClassifier."""
+    global _GLOBAL_INTENT_CLASSIFIER
+    if _GLOBAL_INTENT_CLASSIFIER is None:
+        _GLOBAL_INTENT_CLASSIFIER = ONNXIntentClassifier()
+    return _GLOBAL_INTENT_CLASSIFIER
+
+
 _CMD_SELFIE = re.compile(r"^\s*/(?:selfie)\b", re.IGNORECASE)
 _CMD_IMAGINE = re.compile(r"^\s*/(?:imagine|photo|pic)\s*(.*)", re.IGNORECASE)
 _PHOTO_NEGATIVE = re.compile(
@@ -195,7 +310,10 @@ _FOLLOWUP_PATTERNS = [
 def classify_image_intent(
     message: str, history: list[dict[str, str]] | None = None
 ) -> IntentResult:
-    """Strictly classify user message to determine whether on-demand image generation was requested."""
+    """Classify user message to determine whether on-demand image generation was requested.
+    
+    Uses CPU-only ONNXIntentClassifier (Umranz/intent-classifier) with deterministic fallback.
+    """
     if not isinstance(message, str):
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
     clean = message.strip()
@@ -212,9 +330,11 @@ def classify_image_intent(
     text = _QUOTED.sub(" ", unicodedata.normalize("NFKC", clean)).casefold()
     text = " ".join(text.replace("’", "'").split())
 
+    # Fast-path explicit negations
     if _PHOTO_NEGATIVE.search(text) or _HINDI_NEGATIVE.search(text):
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
+    # Check for follow-up requests referencing an earlier photo turn
     if any(p.search(text) for p in _FOLLOWUP_PATTERNS):
         if history:
             user_msgs = [turn.get("content", "") for turn in history if turn.get("role") == "user"]
@@ -235,27 +355,56 @@ def classify_image_intent(
                     )
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
-    scene_match = _EXPLICIT_SCENE_REQUEST.search(text)
-    if scene_match:
-        scene = (scene_match.group(1) or scene_match.group(2) or scene_match.group(3) or "").strip().rstrip(".?! ")
-        matched_str = scene_match.group(0).lower()
-        is_selfie = "selfie" in matched_str
-        intent = ImageIntent.EXPLICIT_SELFIE if is_selfie else ImageIntent.EXPLICIT_SCENE
-        return IntentResult(intent, scene, True, is_selfie=is_selfie)
-
-    if _ENGLISH_EXPLICIT_PORTRAIT.search(text):
-        return IntentResult(ImageIntent.EXPLICIT_PORTRAIT, "candid portrait", True, is_selfie=False)
-
-    if _ENGLISH_EXPLICIT_SELFIE.search(text) or _HINDI_EXPLICIT_SELFIE.search(text):
-        return IntentResult(ImageIntent.EXPLICIT_SELFIE, "candid smartphone selfie", True, is_selfie=True)
-
+    # Filter out personal user photos of other objects (e.g., 'I took a photo of sunset')
     if _AMBIGUOUS_PHOTO.search(text):
         if re.search(
-            r"\b(?:i took a photo|my photo of|photo frame|in a photo|photos? of (?:my|a|the) (?:dog|cat|house|trip|vacation|food|family|friend))\b",
+            r"\b(?:i took a photo|my photo of|photo frame|in a photo|photos? of (?:my|a|the) (?:dog|cat|house|trip|vacation|food|family|friend|sunset))\b",
             text,
         ):
             return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
-        return IntentResult(ImageIntent.AMBIGUOUS, "", False, is_selfie=False)
+
+    # Pre-route via CPU ONNXIntentClassifier (Umranz/intent-classifier)
+    classifier = get_intent_classifier()
+    label, conf = classifier.classify(clean)
+
+    if label == "IMAGE_GENERATION":
+        try:
+            from image_backend import parse_structured_scene
+
+            struct = parse_structured_scene(text=clean)
+            is_selfie = struct.scene_type == "selfie"
+            intent = (
+                ImageIntent.EXPLICIT_SELFIE
+                if is_selfie
+                else (
+                    ImageIntent.EXPLICIT_PORTRAIT
+                    if struct.scene_type == "portrait"
+                    else ImageIntent.EXPLICIT_SCENE
+                )
+            )
+            parts = []
+            if struct.color and struct.outfit:
+                parts.append(f"{struct.color} {struct.outfit}")
+            elif struct.outfit:
+                parts.append(struct.outfit)
+            if struct.location:
+                parts.append(f"in {struct.location}")
+            if struct.lighting:
+                parts.append(f"under {struct.lighting}")
+            if struct.residual_attributes:
+                parts.append(struct.residual_attributes)
+            scene = " ".join(parts).strip()
+            if not scene:
+                scene = "candid smartphone selfie" if is_selfie else "candid portrait"
+            return IntentResult(intent, scene, True, is_selfie=is_selfie)
+        except Exception:
+            is_selfie = "selfie" in clean.lower()
+            return IntentResult(
+                ImageIntent.EXPLICIT_SELFIE if is_selfie else ImageIntent.EXPLICIT_SCENE,
+                "candid smartphone selfie" if is_selfie else "candid portrait",
+                True,
+                is_selfie=is_selfie,
+            )
 
     return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
