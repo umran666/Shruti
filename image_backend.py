@@ -493,10 +493,10 @@ def parse_structured_scene(
         stype = "portrait"
     elif not raw_stripped:
         stype = "photo"
-    elif re.search(r"\b(?:selfie|selfies|pic of yourself|picture of you|photo of you|your photo)\b", lower):
+    elif re.search(r"\b(?:selfie|selfies|pic of yourself|picture of you|photo of you|your photo|apni photo|apna photo|apni pic|apna pic|apni selfie|ek selfie|tumhari photo|tumhari pic|teri photo|teri pic)\b", lower):
         if re.search(r"\b(?:portrait|portraits)\b", lower):
             stype = "portrait"
-        elif "selfie" in lower or "selfies" in lower:
+        elif "selfie" in lower or "selfies" in lower or "apni" in lower or "apna" in lower:
             stype = "selfie"
         else:
             stype = "photo"
@@ -792,6 +792,9 @@ RESIDUAL_STOPWORDS = {
     "photo", "picture", "pic", "selfie", "selfies", "portrait", "portraits", "me", "you", "your",
     "sitting", "standing", "yep", "yes", "sure", "ok", "okay", "please", "can", "could", "would",
     "take", "send", "generate", "show", "give", "make",
+    "apni", "apna", "apne", "bhejo", "bhejna", "dikhao", "dikhana", "na", "dedo", "de", "do",
+    "karo", "karna", "chahiye", "ek", "meri", "mera", "mere", "tumhari", "teri", "humein", "mujhe",
+    "tasveer", "tasvir",
 }
 
 

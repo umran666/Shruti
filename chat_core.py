@@ -365,7 +365,7 @@ def classify_image_intent(
 
     # Pre-route via CPU ONNXIntentClassifier (Umranz/intent-classifier)
     classifier = get_intent_classifier()
-    label, conf = classifier.classify(clean)
+    label, conf = classifier.classify(text)
 
     if label == "IMAGE_GENERATION":
         scene_match = _EXPLICIT_SCENE_REQUEST.search(text)
@@ -384,8 +384,13 @@ def classify_image_intent(
         try:
             from image_backend import parse_structured_scene
 
-            struct = parse_structured_scene(text=clean)
-            is_selfie = struct.scene_type == "selfie"
+            struct = parse_structured_scene(text=text)
+            is_selfie = (
+                struct.scene_type == "selfie"
+                or bool(_ENGLISH_EXPLICIT_SELFIE.search(text))
+                or bool(_HINDI_EXPLICIT_SELFIE.search(text))
+                or "selfie" in text
+            )
             intent = (
                 ImageIntent.EXPLICIT_SELFIE
                 if is_selfie
@@ -411,7 +416,11 @@ def classify_image_intent(
                 scene = "candid smartphone selfie" if is_selfie else "candid portrait"
             return IntentResult(intent, scene, True, is_selfie=is_selfie)
         except Exception:
-            is_selfie = "selfie" in clean.lower()
+            is_selfie = (
+                "selfie" in text
+                or bool(_ENGLISH_EXPLICIT_SELFIE.search(text))
+                or bool(_HINDI_EXPLICIT_SELFIE.search(text))
+            )
             return IntentResult(
                 ImageIntent.EXPLICIT_SELFIE if is_selfie else ImageIntent.EXPLICIT_SCENE,
                 "candid smartphone selfie" if is_selfie else "candid portrait",

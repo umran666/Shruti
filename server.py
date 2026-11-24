@@ -2,7 +2,18 @@
 # ruff: noqa: I001, E402
 
 # Required before torch, transformers, or inference for ZeroGPU CUDA emulation.
-import spaces
+try:
+    import spaces
+except ImportError:
+    class _MockSpaces:
+        @staticmethod
+        def GPU(func=None, **kwargs):
+            if func is not None:
+                return func
+            def decorator(f):
+                return f
+            return decorator
+    spaces = _MockSpaces()
 
 # Backward compatibility shim for Gradio 4 with huggingface_hub >= 0.28
 try:
@@ -106,7 +117,7 @@ def generate_on_gpu(message: str, user_name: str, history: list[dict[str, str]])
 def generate_image_on_gpu(scene: str, user_name: str, request_id: str = "", is_selfie: bool = True, session_id: str = "", **kwargs: Any):
     global image_runtime
     if image_runtime is None:
-        provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
+        provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
         try:
             image_runtime = load_image_runtime(provider_name=provider)
         except Exception as err:
