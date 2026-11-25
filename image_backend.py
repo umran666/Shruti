@@ -573,7 +573,17 @@ def parse_structured_scene(
     outfit: str | None = None
     color: str | None = None
 
-    if re.search(r"\b(?:red\s+sa(?:ree|ri))\b", lower):
+    # Check explicit undressing / nudity / topless cues BEFORE garment keywords (e.g. "take off your dress")
+    if re.search(r"\btopless\b|\b(?:take\s+off|taking\s+off|remove|removing)\s+(?:your\s+|ur\s+|the\s+)?(?:shirt|top|bra)\b", lower):
+        outfit = "topless"
+    elif re.search(
+        r"\b(?:take\s+off|taking\s+off|remove|removing)\s+(?:your\s+|ur\s+|the\s+|all\s+)?(?:clothes|outfit|dress|saree|sari|kurti|lehenga|gown|panties|bikini|underwear)\b"
+        r"|\b(?:without|no)\s+(?:any\s+)?(?:clothes|clothing|outfit|dress|bra|panties|underwear)\b"
+        r"|\b(?:undress(?:ing|ed)?|get\s+naked|strip(?:ping)?|nude|nudes|naked)\b",
+        lower,
+    ):
+        outfit = "nude"
+    elif re.search(r"\b(?:red\s+sa(?:ree|ri))\b", lower):
         outfit, color = "saree", "red"
     elif m := re.search(r"\b(\w+)\s+sa(?:ree|ri)\b", lower):
         matched_col = m.group(1)
@@ -737,7 +747,7 @@ def parse_structured_scene(
     # 5. Residual unparsed attributes extraction
     # Mask all recognized tokens to discover user-specified accessories, actions, or arbitrary attributes
     all_known_patterns = [
-        r"\b(?:send\s+(?:me\s+)?(?:a\s+)?|can\s+you\s+(?:take|send)\s+(?:a\s+)?|take\s+(?:a\s+)?|generate\s+(?:an?\s+)?image\s+of\s+|your\s+photo|selfie\s+of\s+you|pic\s+of\s+yourself|picture\s+of\s+you|photo\s+of\s+you|selfies?|portraits?|photos?|pictures?|pics?)\b",
+        r"\b(?:send(?:\s+me)?(?:\s+(?:a|an|your|ur))?|can\s+you\s+(?:take|send)(?:\s+(?:a|an|your|ur))?|take(?:\s+(?:a|an|your|ur))?|generate(?:\s+(?:an?|your))?\s+image\s+of|i\s+want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|i\s+wanna\s+see(?:\s+(?:a|an|you|your|ur))?|wanna\s+see(?:\s+(?:a|an|you|your|ur))?|can\s+i\s+see(?:\s+(?:a|an|you|your|ur))?|let\s+me\s+see(?:\s+(?:a|an|you|your|ur))?|show\s+me(?:\s+(?:a|an|you|your|ur))?|give\s+me(?:\s+(?:a|an|you|your|ur))?|drop(?:\s+(?:a|an|you|your|ur))?|your\s+photo|selfie\s+of\s+you|pic\s+of\s+yourself|picture\s+of\s+you|photo\s+of\s+you|selfies?|portraits?|photos?|pictures?|pics?)\b",
         r"\b(?:85mm\s*(?:portrait\s*lens|lens)?|35mm\s*(?:natural\s*photography\s*lens|lens)?|close-up\s+smartphone\s+camera|smartphone\s*camera|smartphone)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:red|green|blue|yellow|pink|purple|black|white|gold|golden|emerald|maroon|orange|traditional)\s+sa(?:ree|ri)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?sa(?:ree|ri)\b",
@@ -749,7 +759,9 @@ def parse_structured_scene(
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:blue\s+)?(?:denim\s+jacket|denim|jeans)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:traditional\s+kurti|floral\s+kurti|kurti|salwar|anarkali)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(?:sheer|sexy|hot|cute)\s+)?(?:(\w+)\s+)?(?:lace\s+lingerie|lingerie|bra\s+and\s+panties|bra|panties|bodysuit|corset|nightgown|nightie|negligee|stockings)\b",
-        r"\b(?:topless|nude|naked|undressed)\b",
+        r"\b(?:take\s+off|taking\s+off|remove|removing)\s+(?:your\s+|ur\s+|the\s+|all\s+)?(?:clothes|outfit|dress|saree|sari|shirt|top|kurti|lehenga|gown|bra|panties|bikini|underwear)\b",
+        r"\b(?:without|no)\s+(?:any\s+)?(?:clothes|clothing|outfit|dress|bra|panties|underwear)\b",
+        r"\b(?:topless|nude|nudes|naked|undressed|undressing|undress|get\s+naked|strip|stripping)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:floral\s+summer\s+dress|summer\s+dress|sundress|floral\s+dress|pastel\s+dress|dress)\b",
         r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:lush\s+)?(?:green\s+)?(?:botanical\s+garden|garden|park|lawn|nature|botanical)\b",
         r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:serene\s+)?(?:ocean\s+)?(?:beach|ocean|sea|seaside|coast)\b",
@@ -801,6 +813,10 @@ def parse_structured_scene(
             cg = _clean_residual_chunk(gap, is_outdoor=is_outdoor, is_night=is_night)
             if cg:
                 residuals.append(cg)
+    else:
+        cg = _clean_residual_chunk(cleaned_no_quotes, is_outdoor=is_outdoor, is_night=is_night)
+        if cg:
+            residuals.append(cg)
     residual_attributes = ", ".join(residuals) if residuals else None
 
     return StructuredScene(
@@ -905,8 +921,10 @@ def enrich_scene_prompt(user_text: str, is_selfie: bool | None = None) -> tuple[
                 components.append(f"wearing stylish {col_str}swimwear")
             else:
                 components.append(f"wearing a stylish {col_str}{scene_obj.outfit}")
-        elif scene_obj.outfit in ("topless", "nude", "naked", "undressed"):
-            components.append(scene_obj.outfit)
+        elif scene_obj.outfit == "topless":
+            components.append("topless, bare chest, exposed breasts, no shirt, no bra")
+        elif scene_obj.outfit in ("nude", "naked", "undressed"):
+            components.append("completely nude, naked bare body, no clothes")
         elif scene_obj.outfit in ("evening gown", "dress"):
             if scene_obj.color == "black":
                 components.append("wearing an elegant black dress and evening gown, subtle delicate gold jewelry")

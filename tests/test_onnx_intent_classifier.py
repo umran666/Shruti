@@ -88,6 +88,10 @@ def test_casual_greetings_never_trigger_image_generation(classifier, msg):
         "apni cute selfie bhejo na",
         "Kaisi lag rahi ho aaj, pic dikhao",
         "show me yourself in black lace lingerie",
+        "send nudes",
+        "take off your dress and send a selfie",
+        "show me your boobs",
+        "can i see you naked?",
     ],
 )
 def test_real_photo_requests_still_trigger(classifier, msg):

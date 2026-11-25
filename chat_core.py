@@ -104,7 +104,8 @@ class ONNXIntentClassifier:
     _VISUAL_CUE_RE = re.compile(
         r"\b(?:photo\w*|selfie\w*|pics?|picx|photu|pictures?|snaps?|portraits?|images?|face|chehra|"
         r"look\w*|see|c|show\w*|watch\w*|view\w*|wear\w*|dress\w*|outfit\w*|cloth\w*|saree\w*|sari\w*|"
-        r"lehenga\w*|kurti\w*|bikini\w*|swim\w*|lingerie|bra|panties|nude|naked|topless|gown\w*|hoodie|"
+        r"lehenga\w*|kurti\w*|bikini\w*|swim\w*|lingerie|bra|panties|nude|nudes|naked|topless|undress\w*|"
+        r"strip\w*|boobs|breasts|tits|cleavage|ass|butt|pussy|nipples|nsfw|gown\w*|hoodie|"
         r"pajama\w*|suit|blazer|jhumka\w*|jeans|skirt|shorts|camera|pose|posing|click|"
         r"tasveer\w*|tasvir\w*|bhej\w*|dikha\w*|dekh\w*)\b",
         re.IGNORECASE,
@@ -311,7 +312,11 @@ _ENGLISH_EXPLICIT_SELFIE = re.compile(
     r"|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b"
     r"|\b(?:(?:a|an|one|your|ur|the) )?(?:photo|selfie|picture|pic|snap|photograph) of (?:you|yourself|urself|shruti)\b"
     r"|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b"
-    r"|\b(?:selfie|photo|pic) (?:please|plz|pls)\b",
+    r"|\b(?:selfie|photo|pic) (?:please|plz|pls)\b"
+    r"|\b(?:send|give|show|drop|post|share|take)(?: me)?(?: a| some| your| ur)? nudes?\b"
+    r"|\b(?:take off|remove) (?:your |ur |all )?(?:clothes|outfit|dress|shirt|top|saree|bra|panties)\b"
+    r"|\b(?:get (?:naked|undressed)|undress(?: yourself)?|strip(?: for me)?)\b"
+    r"|\b(?:show me|let me see|wanna see|want to see|can i see) (?:your |ur )?(?:body|boobs|breasts|tits|cleavage|ass|butt|pussy|nipples|lingerie|bikini|nude|naked)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_SCENE_REQUEST = re.compile(
@@ -440,10 +445,10 @@ def classify_image_intent(
                 parts.append(f"in {struct.location}")
             if struct.lighting:
                 parts.append(f"under {struct.lighting}")
-            if struct.residual_attributes and (struct.outfit or struct.location):
+            if struct.residual_attributes:
                 parts.append(struct.residual_attributes)
             scene = " ".join(parts).strip()
-            if not scene or (is_selfie and not struct.outfit and not struct.location):
+            if not scene or (is_selfie and not struct.outfit and not struct.location and not struct.residual_attributes):
                 scene = "candid smartphone selfie" if is_selfie else "candid portrait"
             return IntentResult(intent, scene, True, is_selfie=is_selfie)
         except Exception:

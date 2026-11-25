@@ -483,10 +483,13 @@ def create_app(
 
         if is_explicit:
             if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                scene_desc = intent_res.scene
-                if not scene_desc.startswith("in ") and not scene_desc.startswith("under ") and not scene_desc.startswith("wearing "):
-                    scene_desc = f"in {scene_desc}"
-                yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
+                if intent_res.scene in ("nude", "naked", "topless", "undressed"):
+                    yield "I'd love to! Taking that photo for you right now... 📸✨"
+                else:
+                    scene_desc = intent_res.scene
+                    if not scene_desc.startswith("in ") and not scene_desc.startswith("under ") and not scene_desc.startswith("wearing "):
+                        scene_desc = f"in {scene_desc}"
+                    yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
             elif intent_res.is_selfie:
                 yield "I'd love to! Taking a sweet selfie for you right now... 📸✨"
             else:

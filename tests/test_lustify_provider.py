@@ -16,8 +16,10 @@ from image_backend import (
     LustifySDXLProvider,
     RealisticVisionV51Provider,
     build_lustify_prompt,
+    enrich_scene_prompt,
     get_image_provider,
     load_image_runtime,
+    parse_structured_scene,
 )
 from image_service import ImageConfig
 
@@ -46,6 +48,19 @@ class TestLustifySDXLProvider(unittest.TestCase):
         selfie = build_lustify_prompt("cozy bedroom selfie", is_selfie=True)
         self.assertIn("smartphone selfie", selfie)
         self.assertNotIn(":1.2)", selfie)
+
+    def test_undressing_and_explicit_scene_parsing(self):
+        undress = parse_structured_scene("take off your dress and send a selfie")
+        self.assertEqual(undress.outfit, "nude")
+        enriched_undress, _ = enrich_scene_prompt("take off your dress and send a selfie", is_selfie=True)
+        self.assertIn("nude", enriched_undress)
+        self.assertNotIn("gown", enriched_undress)
+
+        topless = parse_structured_scene("take off your bra")
+        self.assertEqual(topless.outfit, "topless")
+
+        residual_only = parse_structured_scene("show me your boobs")
+        self.assertEqual(residual_only.residual_attributes, "boobs")
 
     def test_mock_sdxl_pipe_execution_no_ip_adapter(self):
         mock_pipe = MagicMock()
