@@ -117,7 +117,7 @@ def generate_on_gpu(message: str, user_name: str, history: list[dict[str, str]])
 def generate_image_on_gpu(scene: str, user_name: str, request_id: str = "", is_selfie: bool = True, session_id: str = "", **kwargs: Any):
     global image_runtime
     if image_runtime is None:
-        provider = os.environ.get("IMAGE_PROVIDER", "realistic_vision").strip().lower()
+        provider = os.environ.get("IMAGE_PROVIDER", "lustify").strip().lower()
         try:
             image_runtime = load_image_runtime(provider_name=provider)
         except Exception as err:
@@ -663,8 +663,8 @@ if __name__ == "__main__":
     except Exception as exc:
         LOGGER.warning("ONNXIntentClassifier preload notice: %s", exc)
 
-    # Primary image runtime initialization defaulting to Qwen-Image-2.1 GGUF DiT
-    provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
+    # Primary image runtime initialization defaulting to LUSTIFY V9 (SDXL)
+    provider = os.environ.get("IMAGE_PROVIDER", "lustify").strip().lower()
     try:
         LOGGER.info("Preloading image runtime with primary provider '%s'...", provider)
         image_runtime = load_image_runtime(provider_name=provider)

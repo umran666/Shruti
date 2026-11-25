@@ -61,9 +61,10 @@ def get_reference_image_path() -> Path | None:
     return None
 
 
-# Realistic Vision V5.1 Fallback Constants
+# Image Generation Model Constants
 IMAGE_MODEL_ID = "SG161222/Realistic_Vision_V5.1_noVAE"
 VAE_MODEL_ID = "stabilityai/sd-vae-ft-mse"
+LUSTIFY_MODEL_ID = "kkkkk26/lustify_v9"
 
 # Qwen-Image-2.1 GGUF Model & Component Specifications
 QWEN_MODEL_REPO = "KasugaiSakura/Qwen-Image-2.1-Uncensored-Abenzerps-GGUF"
@@ -223,6 +224,25 @@ def build_shruti_selfie_prompt(scene_prompt: str) -> str:
         return f"({clean_scene}:1.2), {identity_anchor}, {selfie_anchor}"
     default_scene = "(sweet candid companion selfie:1.1)"
     return f"{default_scene}, {identity_anchor}, {selfie_anchor}"
+
+
+def build_lustify_prompt(scene_prompt: str, is_selfie: bool = False) -> str:
+    """Build a natural-language SDXL prompt for LUSTIFY V9 without SD1.5 weight syntax."""
+    clean_scene = " ".join(scene_prompt.strip().split()) if scene_prompt else ""
+    is_generic = clean_scene.lower() in ("", "candid", "candid smartphone selfie", "candid portrait", "selfie")
+    if is_selfie:
+        base = (
+            "candid close-up smartphone selfie of Shruti, young South Asian Indian woman in her early 20s, "
+            "pretty oval face, expressive dark brown eyes, long thick dark wavy hair, warm gentle smile, "
+            "direct eye contact, arm extended holding phone, soft ambient lighting, realistic skin texture, natural 35mm photography"
+        )
+        return base if is_generic else f"{clean_scene}, {base}"
+    base = (
+        "candid portrait photo of Shruti, young South Asian Indian woman in her early 20s, "
+        "pretty oval face, expressive dark brown eyes, long thick dark wavy hair, warm gentle smile, "
+        "photorealistic, highly detailed natural skin texture, soft flattering lighting, shallow depth of field, shot on 35mm photography"
+    )
+    return base if is_generic else f"{clean_scene}, {base}"
 
 
 def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
@@ -607,6 +627,13 @@ def parse_structured_scene(
     elif re.search(r"\b(?:floral\s+summer\s+dress|summer\s+dress|sundress|floral\s+dress|pastel\s+dress)\b", lower):
         outfit = "summer dress"
         color = "floral" if "floral" in lower else "pastel"
+    elif m := re.search(r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(?:sheer|sexy|hot|cute)\s+)?(?:(\w+)\s+)?(lace\s+lingerie|lingerie|bra\s+and\s+panties|bra|panties|bodysuit|corset|nightgown|nightie|negligee|stockings)\b", lower):
+        outfit = m.group(2).lower()
+        matched_col = (m.group(1) or "").lower()
+        if matched_col in ("red", "green", "blue", "yellow", "pink", "purple", "black", "white", "gold", "golden", "emerald", "maroon", "orange", "floral", "pastel", "sheer"):
+            color = matched_col
+    elif m := re.search(r"\b(?:topless|nude|naked|undressed)\b", lower):
+        outfit = m.group(0).lower()
     elif re.search(r"\bdress\b", lower):
         outfit = "dress"
         if "black" in lower:
@@ -713,6 +740,8 @@ def parse_structured_scene(
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(?:soft\s+)?(?:pastel\s+)?(?:lavender|cream|cozy)\s+)?(?:cozy\s+knit\s+sweater|knit\s+sweater|sweater|cardigan|knit)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:blue\s+)?(?:denim\s+jacket|denim|jeans)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:traditional\s+kurti|floral\s+kurti|kurti|salwar|anarkali)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(?:sheer|sexy|hot|cute)\s+)?(?:(\w+)\s+)?(?:lace\s+lingerie|lingerie|bra\s+and\s+panties|bra|panties|bodysuit|corset|nightgown|nightie|negligee|stockings)\b",
+        r"\b(?:topless|nude|naked|undressed)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:floral\s+summer\s+dress|summer\s+dress|sundress|floral\s+dress|pastel\s+dress|dress)\b",
         r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:lush\s+)?(?:green\s+)?(?:botanical\s+garden|garden|park|lawn|nature|botanical)\b",
         r"\b(?:in\s+(?:an?\s+|the\s+)?|at\s+(?:an?\s+|the\s+)?|on\s+(?:an?\s+|the\s+)?|under\s+(?:an?\s+|the\s+)?)?(?:serene\s+)?(?:ocean\s+)?(?:beach|ocean|sea|seaside|coast)\b",
@@ -795,7 +824,7 @@ RESIDUAL_STOPWORDS = {
     "apni", "apna", "apne", "bhejo", "bhejna", "dikhao", "dikhana", "na", "dedo", "de", "do",
     "karo", "karna", "chahiye", "ek", "meri", "mera", "mere", "tumhari", "teri", "humein", "mujhe",
     "tasveer", "tasvir",
-    "i", "im", "i'm", "want", "wanna", "see", "wish", "love", "like", "need", "let", "tell", "look", "looking", "have", "had", "got", "get",
+    "i", "im", "i'm", "want", "wanna", "see", "wish", "love", "like", "need", "let", "tell", "look", "looking", "have", "had", "got", "get", "yourself", "urself", "myself",
 }
 
 
@@ -868,6 +897,8 @@ def enrich_scene_prompt(user_text: str, is_selfie: bool | None = None) -> tuple[
                 components.append(f"wearing stylish {col_str}swimwear")
             else:
                 components.append(f"wearing a stylish {col_str}{scene_obj.outfit}")
+        elif scene_obj.outfit in ("topless", "nude", "naked", "undressed"):
+            components.append(scene_obj.outfit)
         elif scene_obj.outfit in ("evening gown", "dress"):
             if scene_obj.color == "black":
                 components.append("wearing an elegant black dress and evening gown, subtle delicate gold jewelry")
@@ -1301,6 +1332,152 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         return image, metadata
 
 
+class LustifySDXLProvider(ImageGenerationProvider):
+    """Encapsulates LUSTIFY V9 (SDXL 1.0) Diffusers pipeline without IP-Adapter constraints."""
+
+    def __init__(
+        self,
+        pipe: Any = None,
+        device: str = "cuda",
+        is_mock: bool = False,
+        available: bool = True,
+        **kwargs: Any,
+    ):
+        self.pipe = pipe
+        self.device = device
+        self.ip_adapter_loaded = False
+        self.is_mock = bool(is_mock)
+        self._available = available
+        self.model_id = LUSTIFY_MODEL_ID
+        self.vae_id = "baked_sdxl_vae"
+        self.call_count = 0
+
+    def provider_name(self) -> str:
+        return "lustify"
+
+    def is_available(self) -> bool:
+        if self._available is not None:
+            return bool(self._available)
+        if self.is_mock or self.pipe is not None:
+            return True
+        try:
+            import torch
+            is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID"))
+            if not is_zerogpu and not torch.cuda.is_available():
+                return False
+            from diffusers import StableDiffusionXLPipeline  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def generate(
+        self,
+        scene: str = "",
+        is_selfie: bool = True,
+        *,
+        negative_prompt: str = "",
+        seed: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        num_inference_steps: int | None = None,
+        guidance_scale: float | None = None,
+        **kwargs: Any,
+    ) -> tuple[Image.Image, dict[str, Any]]:
+        import torch
+
+        width = width or 832
+        height = height or 1216
+        num_inference_steps = num_inference_steps or 28
+        guidance_scale = guidance_scale if guidance_scale is not None else 5.0
+
+        self.call_count += 1
+        prompt = build_lustify_prompt(scene, is_selfie=is_selfie)
+        neg_prompt = (
+            negative_prompt
+            if negative_prompt and negative_prompt != DEFAULT_NEGATIVE_PROMPT
+            else build_shruti_negative_prompt(is_selfie=is_selfie, scene=scene)
+        )
+
+        identity_mode = "prompt_anchor_fallback"
+        drift_disclosure = "Pure LUSTIFY V9 SDXL prompt conditioning active (IP-Adapter disabled for unconstrained poses)."
+
+        cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
+        if cancel_token and cancel_token.is_set():
+            raise RuntimeError("Diffusion generation cancelled")
+
+        has_cuda = torch.cuda.is_available() if torch is not None else False
+        if self.pipe is None:
+            if not self.is_mock and not bool(os.environ.get("TESTING") or os.environ.get("CI") or not has_cuda):
+                raise RuntimeError("LustifySDXLProvider pipe is not loaded on CUDA or missing.")
+            mock = MockImageProvider(device=self.device, allow_synthetic_mock=True)
+            img, meta = mock.generate(
+                scene=scene,
+                is_selfie=is_selfie,
+                negative_prompt=neg_prompt,
+                seed=seed,
+                width=width,
+                height=height,
+                num_inference_steps=num_inference_steps,
+                guidance_scale=guidance_scale,
+                cancel_token=cancel_token,
+            )
+            meta.update({
+                "status": "COMPLETED",
+                "model": self.model_id,
+                "provider": "lustify",
+                "identity_mode": identity_mode,
+                "drift_disclosure": drift_disclosure,
+                "prompt": prompt,
+                "scene": scene,
+                "is_selfie": is_selfie,
+                "width": width,
+                "height": height,
+                "image_id": secrets.token_hex(16),
+            })
+            return img, meta
+
+        generator = None
+        if seed is not None:
+            generator = torch.Generator(device=self.device).manual_seed(seed)
+
+        call_kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "negative_prompt": neg_prompt,
+            "width": width,
+            "height": height,
+            "num_inference_steps": num_inference_steps,
+            "guidance_scale": guidance_scale,
+            "generator": generator,
+        }
+
+        if cancel_token is not None:
+            def _sdxl_step_callback(pipe_obj: Any, step_index: int, timestep: Any, callback_kwargs: dict[str, Any]):
+                if cancel_token.is_set():
+                    raise RuntimeError("Diffusion generation cancelled")
+                return callback_kwargs
+            call_kwargs["callback_on_step_end"] = _sdxl_step_callback
+
+        with torch.inference_mode():
+            output = self.pipe(**call_kwargs)
+            image = output.images[0]
+
+        metadata = {
+            "status": "COMPLETED",
+            "model": self.model_id,
+            "provider": "lustify",
+            "identity_mode": identity_mode,
+            "drift_disclosure": drift_disclosure,
+            "width": width,
+            "height": height,
+            "prompt": prompt,
+            "negative_prompt": neg_prompt,
+            "scene": scene,
+            "is_selfie": is_selfie,
+            "image_id": secrets.token_hex(16),
+        }
+        return image, metadata
+
+
 class QwenImage21Provider(ImageGenerationProvider):
     """Qwen-Image-2.1 Uncensored GGUF DiT provider on ZeroGPU with CPU text encoder offloading."""
 
@@ -1592,6 +1769,9 @@ class QwenImage21Provider(ImageGenerationProvider):
 
 
 PROVIDERS: dict[str, type[ImageGenerationProvider]] = {
+    "lustify": LustifySDXLProvider,
+    "lustify_v9": LustifySDXLProvider,
+    "sdxl": LustifySDXLProvider,
     "qwen": QwenImage21Provider,
     "qwen_image_2.1": QwenImage21Provider,
     "sd15": RealisticVisionV51Provider,
@@ -1608,13 +1788,16 @@ def get_image_provider(
 ) -> ImageGenerationProvider:
     """Resolve and return an ImageGenerationProvider according to selection & fallback hierarchy."""
     if provider_name is None:
-        req_provider = os.environ.get("IMAGE_PROVIDER", "qwen").strip().lower()
+        req_provider = os.environ.get("IMAGE_PROVIDER", "lustify").strip().lower()
     else:
         req_provider = provider_name.strip().lower()
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
     if force_mock or req_provider in ("mock", "mock_image", "mock_runtime", ""):
         return MockImageProvider(device="cpu", **kwargs)
+
+    if req_provider in ("lustify", "lustify_v9", "sdxl"):
+        return LustifySDXLProvider(device=device, **kwargs)
 
     if req_provider in ("qwen", "qwen_image_2.1", "qwen21"):
         return QwenImage21Provider(device=device, **kwargs)
@@ -1959,10 +2142,10 @@ class ImageRuntime:
         negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
         is_selfie: bool | None = None,
         seed: int | None = None,
-        width: int = 512,
-        height: int = 768,
-        num_inference_steps: int = 26,
-        guidance_scale: float = 6.5,
+        width: int | None = None,
+        height: int | None = None,
+        num_inference_steps: int | None = None,
+        guidance_scale: float | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Generate a photorealistic image with capability-token authorization and session-isolated idempotency."""
@@ -2005,12 +2188,22 @@ class ImageRuntime:
             }
 
         self.call_count += 1
+        is_sdxl = isinstance(getattr(self, "active_provider", None), LustifySDXLProvider)
+        width = width if width is not None else (832 if is_sdxl else 512)
+        height = height if height is not None else (1216 if is_sdxl else 768)
+        num_inference_steps = num_inference_steps if num_inference_steps is not None else (28 if is_sdxl else 26)
+        guidance_scale = guidance_scale if guidance_scale is not None else (5.0 if is_sdxl else 6.5)
+
         clean_scene, detected_selfie = enrich_scene_prompt(scene, is_selfie=is_selfie)
         is_selfie_final = is_selfie if is_selfie is not None else detected_selfie
         prompt = (
-            build_shruti_selfie_prompt(clean_scene)
-            if is_selfie_final
-            else build_shruti_prompt(clean_scene)
+            build_lustify_prompt(clean_scene, is_selfie=is_selfie_final)
+            if is_sdxl
+            else (
+                build_shruti_selfie_prompt(clean_scene)
+                if is_selfie_final
+                else build_shruti_prompt(clean_scene)
+            )
         )
         negative_prompt_final = (
             negative_prompt
@@ -2198,7 +2391,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
     import torch
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
-    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "realistic_vision")).strip().lower()
+    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "lustify")).strip().lower()
 
     if force_mock or req_provider in ("mock", "mock_runtime"):
         LOGGER.info("CUDA unavailable or IMAGE_MOCK set; initializing offline mock ImageRuntime.")
@@ -2211,7 +2404,39 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
         provider = MockImageProvider(device="cpu", allow_synthetic_mock=True)
         return ImageRuntime(pipe=None, device="cpu", is_mock=True, provider=provider)
 
-    # 1. Staging engine: Qwen-Image-2.1 Uncensored GGUF DiT on CUDA with offloaded text encoder (staging isolated)
+    # 1. Primary uncensored SDXL engine: LUSTIFY V9 without IP-Adapter
+    if req_provider in ("lustify", "lustify_v9", "sdxl"):
+        try:
+            from diffusers import DPMSolverMultistepScheduler, StableDiffusionXLPipeline
+
+            LOGGER.info("Loading LUSTIFY V9 (SDXL) from %s...", LUSTIFY_MODEL_ID)
+            pipe = StableDiffusionXLPipeline.from_pretrained(
+                LUSTIFY_MODEL_ID,
+                torch_dtype=torch.float16,
+                use_safetensors=True,
+            )
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                pipe.scheduler.config,
+                use_karras_sigmas=True,
+                algorithm_type="sde-dpmsolver++",
+            )
+            if hasattr(pipe, "enable_vae_slicing"):
+                pipe.enable_vae_slicing()
+            pipe.to(device)
+
+            lustify_provider = LustifySDXLProvider(pipe=pipe, device=device, is_mock=False)
+            runtime = ImageRuntime(pipe=pipe, device=device, is_mock=False, provider=lustify_provider)
+            runtime.ip_adapter_loaded = False
+            LOGGER.info("LustifySDXLProvider successfully loaded on %s.", device)
+            return runtime
+        except Exception as exc:
+            LOGGER.warning(
+                "Failed to initialize LustifySDXLProvider (%s): %s. Falling back to Realistic Vision V5.1.",
+                LUSTIFY_MODEL_ID,
+                exc,
+            )
+
+    # 2. Staging engine: Qwen-Image-2.1 Uncensored GGUF DiT on CUDA with offloaded text encoder (staging isolated)
     if req_provider in ("qwen", "qwen_image_2.1"):
         try:
             qwen_provider = QwenImage21Provider(device=device)

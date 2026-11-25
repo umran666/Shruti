@@ -10,7 +10,7 @@ python_version: 3.10.13
 fullWidth: true
 models:
   - Umranz/Shruti-Soft-2.6b
-  - SG161222/Realistic_Vision_V5.1_noVAE
+  - kkkkk26/lustify_v9
 ---
 
 # Shruti Soft Chat

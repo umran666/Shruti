@@ -311,7 +311,7 @@ function finishTurn(turn, keepPartial = false) {
       const requestId = turn.requestId || ((typeof crypto !== 'undefined' && crypto.randomUUID)
         ? crypto.randomUUID()
         : (`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`));
-      void addPhotoMessage(resolvedScene, requestId, isSelfie);
+      void addPhotoMessage(resolvedScene, requestId, isSelfie, null, turn.message);
     }
   } else {
     removeTurn(turn);
@@ -321,7 +321,7 @@ function finishTurn(turn, keepPartial = false) {
   chatInput.focus();
 }
 
-async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingCard = null) {
+async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingCard = null, originalInstruction = '') {
   const currentEpoch = state.epoch;
   let card = existingCard;
   let shimmer = null;
@@ -371,6 +371,7 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         scene,
+        original_user_instruction: originalInstruction || scene,
         user_name: state.userName,
         request_id: requestId,
         session_id: state.sessionId,
@@ -426,7 +427,7 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
     retryBtn.style.cursor = 'pointer';
     retryBtn.style.marginLeft = '8px';
     retryBtn.addEventListener('click', () => {
-      void addPhotoMessage(scene, requestId, isSelfie, card);
+      void addPhotoMessage(scene, requestId, isSelfie, card, originalInstruction);
     });
     errBox.appendChild(retryBtn);
     card.appendChild(errBox);
