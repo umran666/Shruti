@@ -11,6 +11,9 @@ fullWidth: true
 models:
   - Umranz/Shruti-Soft-2.6b
   - OpenMOSS-Team/MOSS-Image-SFT
+  - axiomofmind/Moss-image-nsfw-uncensored-lora
+  - axiomofmind/Moss-image-beauty-lora
+  - akhaliq/MOSS-Image-Edit-HQ
 ---
 
 # Shruti Soft Chat

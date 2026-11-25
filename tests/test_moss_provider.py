@@ -372,22 +372,39 @@ class TestMOSSSelectionAndEditPatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "armV5.*Beauty|Beauty.*armV5"):
             select_moss_loras("selfie", identity_mode="armV5", lora_preset="beauty")
 
-        # 2. NSFW / undress selfie -> Free-Pose + nsfw_uncensored (moss_xvstyle)
+        # 2. NSFW / undress selfie -> Free-Pose + nsfw_uncensored (0.9) + damped realism_enhancer (0.45)
         plan_nsfw = select_moss_loras("wearing sheer black lace lingerie", is_selfie=True, has_reference_image=True)
         self.assertEqual(plan_nsfw["identity_mode"], "prompt_only")
         self.assertEqual((plan_nsfw["width"], plan_nsfw["height"]), (832, 1216))
-        nsfw_keys = [k for k, _ in plan_nsfw["loras"]]
-        self.assertIn("nsfw_uncensored", nsfw_keys)
-        self.assertNotIn("armV5", nsfw_keys)
-        self.assertNotIn("beauty", nsfw_keys)
+        nsfw_map = dict(plan_nsfw["loras"])
+        self.assertEqual(nsfw_map.get("nsfw_uncensored"), 0.9)
+        self.assertEqual(nsfw_map.get("realism_enhancer"), 0.45)
+        self.assertNotIn("armV5", nsfw_map)
+        self.assertNotIn("beauty", nsfw_map)
         prompt_nsfw = build_moss_prompt(
             "wearing black lace lingerie",
             is_selfie=True,
             identity_mode=plan_nsfw["identity_mode"],
             active_loras=plan_nsfw["loras"],
+            outfit=plan_nsfw["outfit"],
         )
         self.assertIn("moss_xvstyle", prompt_nsfw)
+        self.assertNotIn("close-up upper-body framing", prompt_nsfw)
         self.assertNotIn("my power is surging", prompt_nsfw.lower())
+
+        # Undress framing must lead with medium full-body shot rather than portrait/waist-up crop
+        plan_undress = select_moss_loras("photo of you in undress?", is_selfie=False, has_reference_image=True)
+        enriched_undress_txt, _ = enrich_scene_prompt("photo of you in undress?", is_selfie=False)
+        prompt_undress = build_moss_prompt(
+            enriched_undress_txt,
+            is_selfie=False,
+            identity_mode=plan_undress["identity_mode"],
+            active_loras=plan_undress["loras"],
+            outfit=plan_undress["outfit"],
+        )
+        self.assertTrue(prompt_undress.startswith("moss_xvstyle, a medium full-body photograph"))
+        self.assertNotIn("waist-up framing", prompt_undress)
+        self.assertNotIn("natural candid portrait", prompt_undress)
 
         # 3. SFW Free-Pose portrait -> Beauty + Realism + Turbo8
         plan_port = select_moss_loras("wearing a red saree in a garden", is_selfie=False, has_reference_image=True)

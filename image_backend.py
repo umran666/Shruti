@@ -76,7 +76,7 @@ MOSS_ASSET_REGISTRY: dict[str, dict[str, Any]] = {
         "filename": "pytorch_lora_weights.safetensors",
         "kind": "lora",
         "group": "style",
-        "scale": 0.75,
+        "scale": 0.9,
         "trigger": "moss_xvstyle",
         "role": "Uncensored NSFW LoRA",
     },
@@ -604,7 +604,8 @@ def select_moss_loras(
             if resolved_ckpt is None and turbo_key in avail_set:
                 selected.append((turbo_key, float(MOSS_ASSET_REGISTRY[turbo_key]["scale"])))
             if "realism_enhancer" in avail_set:
-                selected.append(("realism_enhancer", float(MOSS_ASSET_REGISTRY["realism_enhancer"]["scale"])))
+                realism_scale = 0.45 if is_nsfw else float(MOSS_ASSET_REGISTRY["realism_enhancer"]["scale"])
+                selected.append(("realism_enhancer", realism_scale))
             if is_nsfw:
                 if "nsfw_uncensored" in avail_set:
                     selected.append(("nsfw_uncensored", float(MOSS_ASSET_REGISTRY["nsfw_uncensored"]["scale"])))
@@ -690,12 +691,70 @@ def build_moss_prompt(
             f"keeping her face, eyes, and features identical{scene_clause}, {SHRUTI_IDENTITY_PROMPT}"
         )
     else:
-        framing_extra = ", waist-up framing" if outfit in ("topless", "nude") else ""
-        style_block = SHRUTI_SELFIE_STYLE_PROMPT if is_selfie else SHRUTI_PHOTO_STYLE_PROMPT
-        if clean_scene:
-            body = f"{SHRUTI_IDENTITY_PROMPT}, {clean_scene}{framing_extra}, {style_block}"
+        lora_keys = {
+            _resolve_moss_asset_key(entry[0] if isinstance(entry, (tuple, list)) else str(entry))
+            for entry in (active_loras or ())
+        }
+        is_nsfw_prompt = (
+            "nsfw_uncensored" in lora_keys
+            or outfit in (
+                "topless",
+                "nude",
+                "naked",
+                "undressed",
+                "lace lingerie",
+                "lingerie",
+                "bra and panties",
+                "bra",
+                "panties",
+                "bodysuit",
+                "corset",
+                "nightie",
+                "negligee",
+                "bikini",
+                "monokini",
+                "swimsuit",
+                "swimwear",
+            )
+            or bool(_MOSS_NSFW_RE.search(clean_scene))
+        )
+        if is_nsfw_prompt:
+            compact_identity = (
+                "young South Asian woman in her early 20s, smooth warm medium skin tone, "
+                "expressive dark brown eyes, long thick dark wavy hair, soft natural beauty"
+            )
+            if outfit == "topless":
+                shot_lead = (
+                    "a mirror selfie photograph showing her bare chest and torso from head to hips"
+                    if is_selfie
+                    else "a medium three-quarter photograph showing her bare chest and torso from head to hips"
+                )
+            elif outfit in ("nude", "naked", "undressed") or re.search(r"\b(?:nude|naked|undress\w*|strip\w*)\b", clean_scene, re.I):
+                shot_lead = (
+                    "a full-length mirror selfie photograph showing her completely nude bare body from head to thighs"
+                    if is_selfie
+                    else "a medium full-body photograph showing her completely nude bare body from head to thighs"
+                )
+            else:
+                shot_lead = (
+                    "a mirror selfie photograph showing her figure from head to thighs"
+                    if is_selfie
+                    else "a medium three-quarter full-figure photograph from head to thighs"
+                )
+            body_style = (
+                "soft warm bedroom ambient lighting, realistic skin texture, natural relaxed posture, "
+                "uncropped figure framing, authentic candid photograph"
+            )
+            if clean_scene:
+                body = f"{shot_lead}, {clean_scene}, {compact_identity}, {body_style}"
+            else:
+                body = f"{shot_lead}, {compact_identity}, {body_style}"
         else:
-            body = f"{SHRUTI_IDENTITY_PROMPT}{framing_extra}, {style_block}"
+            style_block = SHRUTI_SELFIE_STYLE_PROMPT if is_selfie else SHRUTI_PHOTO_STYLE_PROMPT
+            if clean_scene:
+                body = f"{SHRUTI_IDENTITY_PROMPT}, {clean_scene}, {style_block}"
+            else:
+                body = f"{SHRUTI_IDENTITY_PROMPT}, {style_block}"
 
     if triggers:
         return f"{', '.join(triggers)}, {body}"
@@ -3898,6 +3957,10 @@ class ImageRuntime:
         if active_prov is not None:
             st["provider"] = active_prov.provider_name()
             st["provider_available"] = active_prov.is_available()
+            if hasattr(active_prov, "asset_paths"):
+                st["loaded_loras"] = sorted(
+                    k for k, p in getattr(active_prov, "asset_paths", {}).items() if Path(p).is_file()
+                )
             if hasattr(active_prov, "get_vram_budget"):
                 st["vram_budget"] = active_prov.get_vram_budget()
         return st

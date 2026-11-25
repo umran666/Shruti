@@ -490,7 +490,8 @@ def create_app(
 
         if is_explicit:
             if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                if intent_res.scene in ("nude", "naked", "topless", "undressed"):
+                clean_ack_scene = intent_res.scene.strip().lower().removeprefix("in ").strip()
+                if clean_ack_scene in ("nude", "naked", "topless", "undress", "undressed", "nudes"):
                     yield "I'd love to! Taking that photo for you right now... 📸✨"
                 else:
                     scene_desc = intent_res.scene
