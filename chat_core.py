@@ -100,6 +100,19 @@ class ONNXIntentClassifier:
 
     MODEL_REPO = "Umranz/intent-classifier"
     ID2LABEL = {0: "TEXT_CHAT", 1: "IMAGE_GENERATION"}
+    CONFIDENCE_THRESHOLD = 0.85
+    _VISUAL_CUE_RE = re.compile(
+        r"\b(?:photo\w*|selfie\w*|pics?|picx|photu|pictures?|snaps?|portraits?|images?|face|chehra|"
+        r"look\w*|see|c|show\w*|watch\w*|view\w*|wear\w*|dress\w*|outfit\w*|cloth\w*|saree\w*|sari\w*|"
+        r"lehenga\w*|kurti\w*|bikini\w*|swim\w*|lingerie|bra|panties|nude|naked|topless|gown\w*|hoodie|"
+        r"pajama\w*|suit|blazer|jhumka\w*|jeans|skirt|shorts|camera|pose|posing|click|"
+        r"tasveer\w*|tasvir\w*|bhej\w*|dikha\w*|dekh\w*)\b",
+        re.IGNORECASE,
+    )
+    _USER_OWN_PHOTO_RE = re.compile(
+        r"\b(?:i took a photo|my photo of|photo frame|in a photo|photos? of (?:my|a|the) (?:dog|cat|house|trip|vacation|food|family|friend|sunset))\b",
+        re.IGNORECASE,
+    )
 
     def __init__(self, model_repo: str = MODEL_REPO):
         self.model_repo = model_repo
@@ -147,9 +160,21 @@ class ONNXIntentClassifier:
         if not clean_text:
             return "TEXT_CHAT", 1.0
 
-        lower = clean_text.lower()
+        lower = " ".join(clean_text.lower().split())
         if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower) or _BOUNDARY.search(lower):
             return "TEXT_CHAT", 0.99
+
+        if self._USER_OWN_PHOTO_RE.search(lower):
+            return "TEXT_CHAT", 0.95
+
+        has_explicit_regex = bool(
+            _CMD_SELFIE.match(clean_text)
+            or _CMD_IMAGINE.match(clean_text)
+            or _ENGLISH_EXPLICIT_SELFIE.search(lower)
+            or _HINDI_EXPLICIT_SELFIE.search(lower)
+            or _ENGLISH_EXPLICIT_PORTRAIT.search(lower)
+            or _EXPLICIT_SCENE_REQUEST.search(lower)
+        )
 
         if not self._initialized:
             if not self.initialize():
@@ -158,7 +183,7 @@ class ONNXIntentClassifier:
         try:
             import numpy as np
 
-            encoding = self._tokenizer.encode(clean_text)
+            encoding = self._tokenizer.encode(lower)
             input_ids = np.array([encoding.ids], dtype=np.int64)
             attention_mask = np.array([encoding.attention_mask], dtype=np.int64)
 
@@ -172,6 +197,12 @@ class ONNXIntentClassifier:
             pred_idx = int(np.argmax(probs))
             conf = float(probs[pred_idx])
             label = self.ID2LABEL.get(pred_idx, "TEXT_CHAT")
+
+            if has_explicit_regex:
+                return "IMAGE_GENERATION", max(conf, 0.95)
+            if label == "IMAGE_GENERATION":
+                if conf < self.CONFIDENCE_THRESHOLD or not self._VISUAL_CUE_RE.search(lower):
+                    return "TEXT_CHAT", round(max(1.0 - conf, 0.85 if not self._VISUAL_CUE_RE.search(lower) else 0.65), 4)
             return label, conf
         except Exception:
             return self._fallback_classify(text)

@@ -227,22 +227,30 @@ def build_shruti_selfie_prompt(scene_prompt: str) -> str:
 
 
 def build_lustify_prompt(scene_prompt: str, is_selfie: bool = False) -> str:
-    """Build a natural-language SDXL prompt for LUSTIFY V9 without SD1.5 weight syntax."""
+    """Build a concise natural-language SDXL prompt for LUSTIFY V9 (< 77 CLIP tokens)."""
     clean_scene = " ".join(scene_prompt.strip().split()) if scene_prompt else ""
     is_generic = clean_scene.lower() in ("", "candid", "candid smartphone selfie", "candid portrait", "selfie")
     if is_selfie:
         base = (
-            "candid close-up smartphone selfie of Shruti, young South Asian Indian woman in her early 20s, "
-            "pretty oval face, expressive dark brown eyes, long thick dark wavy hair, warm gentle smile, "
-            "direct eye contact, arm extended holding phone, soft ambient lighting, realistic skin texture, natural 35mm photography"
+            "candid smartphone selfie of Shruti, young Indian woman in her early 20s, "
+            "dark brown eyes, long dark wavy hair, warm smile, natural skin texture, 35mm photo"
         )
         return base if is_generic else f"{clean_scene}, {base}"
     base = (
-        "candid portrait photo of Shruti, young South Asian Indian woman in her early 20s, "
-        "pretty oval face, expressive dark brown eyes, long thick dark wavy hair, warm gentle smile, "
-        "photorealistic, highly detailed natural skin texture, soft flattering lighting, shallow depth of field, shot on 35mm photography"
+        "candid photo of Shruti, young Indian woman in her early 20s, "
+        "dark brown eyes, long dark wavy hair, warm smile, realistic skin texture, soft lighting, 35mm photo"
     )
     return base if is_generic else f"{clean_scene}, {base}"
+
+
+def build_lustify_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
+    """Concise SDXL negative prompt keeping CLIP encoding safely within 77 tokens."""
+    del is_selfie, scene
+    return (
+        "ugly, deformed face, distorted eyes, bad anatomy, bad proportions, "
+        "extra fingers, malformed hands, low quality, blurry, plastic skin, waxy skin, "
+        "cartoon, anime, 3d render, watermark, text, out of frame"
+    )
 
 
 def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
@@ -1395,7 +1403,7 @@ class LustifySDXLProvider(ImageGenerationProvider):
         neg_prompt = (
             negative_prompt
             if negative_prompt and negative_prompt != DEFAULT_NEGATIVE_PROMPT
-            else build_shruti_negative_prompt(is_selfie=is_selfie, scene=scene)
+            else build_lustify_negative_prompt(is_selfie=is_selfie, scene=scene)
         )
 
         identity_mode = "prompt_anchor_fallback"

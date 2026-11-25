@@ -550,24 +550,8 @@ def create_app(
                     closer = asyncio.create_task(asyncio.to_thread(iterator.close))
                     await _join_thread_task(closer)
 
-    @app.api(name="generate_image", concurrency_limit=1, concurrency_id="gpu_execution")
-    async def api_generate_image(
-        scene: str = "", user_name: str = "", request_id: str = "", is_selfie: bool | None = None, session_id: str = ""
-    ) -> dict:
-        """Gradio queue-managed on-demand image generation endpoint."""
-        async with gpu_gate:
-            return await asyncio.to_thread(
-                _dispatch_image,
-                scene=scene,
-                user_name=user_name,
-                request_id=request_id,
-                is_selfie=is_selfie,
-                session_id=session_id,
-            )
-
-    @app.post("/api/image")
-    async def generate_image(body: ImageRequest):
-        # Server-side rate limiting per session (max 5 requests per 60s)
+    async def _run_image_request(body: ImageRequest) -> dict[str, Any]:
+        """Shared rate-limited, scheduler-managed image generation helper for Gradio API and REST."""
         now = time.time()
         client_key = body.session_id.strip() or "anonymous"
         async with rate_lock:
@@ -597,15 +581,44 @@ def create_app(
             created_at=body.created_at or time.time(),
             epoch=body.epoch or 0,
         )
-
         should_wait = True if (body.wait is None and body.sync is None) else bool(body.wait or body.sync)
+        return await scheduler.schedule_image_generation(
+            request=canon_req,
+            dispatch_fn=_dispatch_image,
+            wait=should_wait,
+        )
 
+    @app.api(name="generate_image", concurrency_limit=1, concurrency_id="gpu_execution")
+    async def api_generate_image(
+        scene: str = "",
+        user_name: str = "",
+        request_id: str = "",
+        is_selfie: bool | None = None,
+        session_id: str = "",
+        original_user_instruction: str = "",
+    ) -> dict:
+        """Gradio queue-managed on-demand image generation endpoint (carries HF ZeroGPU iframe auth)."""
         try:
-            result = await scheduler.schedule_image_generation(
-                request=canon_req,
-                dispatch_fn=_dispatch_image,
-                wait=should_wait,
+            return await _run_image_request(
+                ImageRequest(
+                    scene=scene,
+                    user_name=user_name,
+                    request_id=request_id,
+                    is_selfie=is_selfie,
+                    session_id=session_id,
+                    original_user_instruction=original_user_instruction,
+                )
             )
+        except HTTPException as http_err:
+            raise gr.Error(str(http_err.detail)) from http_err
+        except Exception as err:
+            LOGGER.exception("Gradio image generation failed: %s", err)
+            raise gr.Error(f"Image generation failed: {err}") from err
+
+    @app.post("/api/image")
+    async def generate_image(body: ImageRequest):
+        try:
+            result = await _run_image_request(body)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except HTTPException:
             raise

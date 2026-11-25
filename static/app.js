@@ -297,7 +297,7 @@ function finishTurn(turn, keepPartial = false) {
     let isSelfie = userIntent.is_selfie;
 
     // Harmonize with server's instant companion acknowledgement if client regex missed
-    if (!isPhotoRequested && /taking (?:that photo|a (?:sweet )?selfie|a photo)/i.test(turn.reply)) {
+    if (!isPhotoRequested && /(?:taking|snapping) (?:that photo|a (?:sweet )?selfie|a photo)/i.test(turn.reply)) {
       isPhotoRequested = true;
       isSelfie = /selfie/i.test(turn.reply) || /selfie/i.test(turn.message);
       const matchScene = /taking that photo\s+(?:in\s+|at\s+|under\s+)?([^.]+?)\s+for you/i.exec(turn.reply);
@@ -366,23 +366,58 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
   }
 
   try {
-    const res = await fetch('/api/image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    let data = null;
+    try {
+      // Prefer @gradio/client so Hugging Face Spaces iframe negotiates ZeroGPU quota headers cleanly.
+      const client = await connectModel();
+      const job = await client.submit('/generate_image', {
         scene,
         original_user_instruction: originalInstruction || scene,
         user_name: state.userName,
         request_id: requestId,
-        session_id: state.sessionId,
-        is_selfie: isSelfie
-      })
-    });
+        is_selfie: isSelfie,
+        session_id: state.sessionId
+      });
+      for await (const event of job) {
+        if (state.epoch !== currentEpoch) return;
+        if (event.type === 'status' && (event.stage === 'error' || event.success === false)) {
+          throw new Error(typeof event.message === 'string' ? event.message : 'Photo generation failed');
+        }
+        if (event.type === 'data') {
+          data = event.data?.[0] || null;
+        }
+      }
+    } catch (gradioErr) {
+      // Only fall back to REST /api/image when Gradio client or endpoint is unavailable (e.g. non-Gradio host).
+      const msg = gradioErr instanceof Error ? gradioErr.message : String(gradioErr || '');
+      if (/ZeroGPU|quota|runs limit|Rate limit/i.test(msg)) {
+        throw gradioErr;
+      }
+      const res = await fetch('/api/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scene,
+          original_user_instruction: originalInstruction || scene,
+          user_name: state.userName,
+          request_id: requestId,
+          session_id: state.sessionId,
+          is_selfie: isSelfie
+        })
+      });
+      if (state.epoch !== currentEpoch) return;
+      if (!res.ok) {
+        let detail = 'Photo generation failed';
+        try {
+          const errJson = await res.json();
+          if (errJson?.detail) detail = errJson.detail;
+        } catch {}
+        throw new Error(detail);
+      }
+      data = await res.json();
+    }
     if (state.epoch !== currentEpoch) return;
-    if (!res.ok) throw new Error('Photo generation failed');
-    const data = await res.json();
-    if (state.epoch !== currentEpoch) return;
-    if (!data.url) throw new Error('Invalid photo response');
+    if (!data || !data.url) throw new Error('Invalid photo response');
 
     card.replaceChildren();
     const img = document.createElement('img');
@@ -416,7 +451,13 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
     errBox.style.padding = '14px';
     errBox.style.color = '#ff99aa';
     errBox.style.fontSize = '0.85rem';
-    errBox.innerHTML = '<span>Photo generation took too long or was interrupted. </span>';
+    const rawMsg = err instanceof Error ? err.message : '';
+    const errText = /ZeroGPU|quota|runs limit/i.test(rawMsg)
+      ? 'ZeroGPU quota exceeded. Sign in to Hugging Face or retry later. '
+      : 'Photo generation took too long or was interrupted. ';
+    const msgSpan = document.createElement('span');
+    msgSpan.textContent = errText;
+    errBox.appendChild(msgSpan);
     const retryBtn = document.createElement('button');
     retryBtn.textContent = 'Tap to retry 💕';
     retryBtn.style.background = 'none';

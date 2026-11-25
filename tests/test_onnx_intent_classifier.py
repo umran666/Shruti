@@ -56,3 +56,42 @@ def test_classify_image_intent_integration(classifier):
     res_chat = classify_image_intent("I am feeling tired today")
     assert res_chat.is_explicit is False
     assert res_chat.intent == ImageIntent.NONE
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "Hey!",
+        "hey",
+        "hello",
+        "how are you!",
+        "how are you?",
+        "what are you doing?",
+        "tell me about yourself",
+        "can we chat?",
+        "good morning",
+    ],
+)
+def test_casual_greetings_never_trigger_image_generation(classifier, msg):
+    label, _ = classifier.classify(msg)
+    assert label == "TEXT_CHAT", f"{msg!r} falsely classified as {label}"
+    res = classify_image_intent(msg)
+    assert res.is_explicit is False
+    assert res.intent == ImageIntent.NONE
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "Can you take a selfie for me? 💕",
+        "I want to see your dress",
+        "apni cute selfie bhejo na",
+        "Kaisi lag rahi ho aaj, pic dikhao",
+        "show me yourself in black lace lingerie",
+    ],
+)
+def test_real_photo_requests_still_trigger(classifier, msg):
+    label, _ = classifier.classify(msg)
+    assert label == "IMAGE_GENERATION"
+    res = classify_image_intent(msg)
+    assert res.is_explicit is True

@@ -251,6 +251,29 @@ class ServerTests(unittest.TestCase):
 
         asyncio.run(run_concurrent())
 
+    def test_gradio_generate_image_endpoint_uses_shared_scheduler_without_deadlock(self):
+        class MockSvc:
+            status = {"provider": "lustify"}
+
+            def generate(self, scene="", user_name="", **kwargs):
+                return {"image_id": "g1", "url": "/api/image/view/g1?token=t", "scene": scene, "caption": f"hi {user_name}"}
+
+        app = create_app(image_service=MockSvc())
+        img_fn, opts = app._deferred_apis[1]
+        self.assertEqual(opts["api_name"], "generate_image")
+        res = asyncio.run(
+            img_fn(
+                scene="dress",
+                user_name="Umran",
+                request_id="gradio-req-1",
+                is_selfie=False,
+                session_id="gradio-sess",
+                original_user_instruction="I want to see your dress",
+            )
+        )
+        self.assertEqual(res["url"], "/api/image/view/g1?token=t")
+        self.assertEqual(res["caption"], "hi Umran")
+
 
 if __name__ == "__main__":
     unittest.main()
