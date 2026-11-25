@@ -113,11 +113,18 @@ def generate_on_gpu(message: str, user_name: str, history: list[dict[str, str]])
     yield from runtime.stream(message, user_name, history)
 
 
-@spaces.GPU(size="large", duration=60)
-def generate_image_on_gpu(scene: str, user_name: str, request_id: str = "", is_selfie: bool = True, session_id: str = "", **kwargs: Any):
+@spaces.GPU(size="large", duration=120)
+def generate_image_on_gpu(
+    scene: str,
+    user_name: str,
+    request_id: str = "",
+    is_selfie: bool | None = None,
+    session_id: str = "",
+    **kwargs: Any,
+):
     global image_runtime
     if image_runtime is None:
-        provider = os.environ.get("IMAGE_PROVIDER", "lustify").strip().lower()
+        provider = os.environ.get("IMAGE_PROVIDER", "moss").strip().lower()
         try:
             image_runtime = load_image_runtime(provider_name=provider)
         except Exception as err:
@@ -500,7 +507,7 @@ def create_app(
         async with gpu_gate:
             try:
                 iterator = generate(message, user_name, history)
-            except Exception as init_err:
+            except Exception:
                 if is_explicit:
                     if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
                         yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
@@ -532,7 +539,7 @@ def create_app(
                     yield value
             except (ValueError, TimeoutError) as error:
                 raise gr.Error(str(error)) from error
-            except Exception as error:
+            except Exception:
                 if is_explicit and not yielded_any:
                     if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
                         yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
@@ -679,8 +686,8 @@ if __name__ == "__main__":
     except Exception as exc:
         LOGGER.warning("ONNXIntentClassifier preload notice: %s", exc)
 
-    # Primary image runtime initialization defaulting to LUSTIFY V9 (SDXL)
-    provider = os.environ.get("IMAGE_PROVIDER", "lustify").strip().lower()
+    # Primary image runtime initialization defaulting to MOSS-Image-SFT
+    provider = os.environ.get("IMAGE_PROVIDER", "moss").strip().lower()
     try:
         LOGGER.info("Preloading image runtime with primary provider '%s'...", provider)
         image_runtime = load_image_runtime(provider_name=provider)

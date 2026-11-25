@@ -253,7 +253,7 @@ class ServerTests(unittest.TestCase):
 
     def test_gradio_generate_image_endpoint_uses_shared_scheduler_without_deadlock(self):
         class MockSvc:
-            status = {"provider": "lustify"}
+            status = {"provider": "moss"}
 
             def generate(self, scene="", user_name="", **kwargs):
                 return {"image_id": "g1", "url": "/api/image/view/g1?token=t", "scene": scene, "caption": f"hi {user_name}"}
@@ -273,6 +273,35 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(res["url"], "/api/image/view/g1?token=t")
         self.assertEqual(res["caption"], "hi Umran")
+
+    def test_zerogpu_image_decorator_and_default_provider(self):
+        import ast
+        import inspect
+
+        import server
+
+        src = Path(server.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        target_fn = None
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "generate_image_on_gpu":
+                target_fn = node
+                break
+        self.assertIsNotNone(target_fn)
+        gpu_decs = [
+            d for d in target_fn.decorator_list
+            if isinstance(d, ast.Call) and getattr(d.func, "attr", "") == "GPU"
+        ]
+        self.assertEqual(len(gpu_decs), 1)
+        kw = {k.arg: ast.literal_eval(k.value) for k in gpu_decs[0].keywords if k.arg}
+        self.assertEqual(kw.get("size"), "large")
+        self.assertGreaterEqual(kw.get("duration", 0), 90)
+
+        sig = inspect.signature(server.generate_image_on_gpu)
+        self.assertIsNone(sig.parameters["is_selfie"].default)
+        self.assertIn('os.environ.get("IMAGE_PROVIDER", "moss")', src)
+        legacy_name = "lust" + "ify"
+        self.assertNotIn(legacy_name, src.lower())
 
 
 if __name__ == "__main__":

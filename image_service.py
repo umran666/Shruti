@@ -1,7 +1,7 @@
 """Modular, configurable image generation service for Shruti companion photos.
 
 Supports:
-- Local Realistic Vision V5.1 (SD 1.5) via ImageRuntime with identity anchor for Shruti.
+- Local OpenMOSS-Team/MOSS-Image-SFT (MOSSImageProvider) and fallback Diffusers providers via ImageRuntime.
 - Private ephemeral static file storage with cryptographic capability-token authorization.
 - Session-scoped request-ID idempotency (allowing intentional regeneration).
 """
@@ -25,7 +25,7 @@ from typing import Any
 from image_backend import (
     DEFAULT_NEGATIVE_PROMPT,
     IMAGE_MODEL_ID,
-    LUSTIFY_MODEL_ID,
+    MOSS_MODEL_ID,
     PRIVATE_GENERATED_DIR,
     QWEN_MODEL_REPO,
     SHRUTI_CANONICAL_PROMPT,
@@ -33,8 +33,8 @@ from image_backend import (
     ImageGenerationProvider,
     ImageJobState,
     ImageRuntime,
-    LustifySDXLProvider,
     MockImageProvider,
+    MOSSImageProvider,
     QwenImage21Provider,
     RealisticVisionV51Provider,
     ensure_storage_dirs,
@@ -55,7 +55,7 @@ __all__ = [
     "CanonicalPhotoRequest",
     "DEFAULT_TIMEOUT",
     "IMAGE_MODEL_ID",
-    "LUSTIFY_MODEL_ID",
+    "MOSS_MODEL_ID",
     "ImageJobState",
     "NEGATIVE_PROMPT_DEFAULT",
     "SHRUTI_IDENTITY_ANCHOR",
@@ -63,7 +63,7 @@ __all__ = [
     "ImageGenerationProvider",
     "ImageRuntime",
     "ImageService",
-    "LustifySDXLProvider",
+    "MOSSImageProvider",
     "MockImageProvider",
     "QwenImage21Provider",
     "RealisticVisionV51Provider",
@@ -76,16 +76,16 @@ __all__ = [
 
 @dataclass
 class ImageConfig:
-    provider: str = "sd15"  # lustify | sdxl | sd15 | realistic_vision | qwen | mock | flux_klein | z_image_turbo | custom
+    provider: str = "moss"  # moss | moss_image_sft | sd15 | realistic_vision | qwen | mock | flux_klein | z_image_turbo | custom
     api_key: str = ""
     api_url: str = ""
-    model_id: str = IMAGE_MODEL_ID
+    model_id: str = MOSS_MODEL_ID
     fallback_enabled: bool = True
     timeout: int = DEFAULT_TIMEOUT
 
     @classmethod
     def from_env(cls) -> "ImageConfig":
-        provider = os.environ.get("IMAGE_PROVIDER", "sd15").strip().lower()
+        provider = os.environ.get("IMAGE_PROVIDER", "moss").strip().lower()
         api_key = (
             os.environ.get("IMAGE_API_KEY")
             or os.environ.get("HF_TOKEN")
@@ -96,8 +96,10 @@ class ImageConfig:
         model_id = os.environ.get("IMAGE_MODEL_ID", "").strip()
 
         if not model_id:
-            if provider in ("lustify", "lustify_v9", "sdxl"):
-                model_id = LUSTIFY_MODEL_ID
+            if provider in ("moss", "moss_image_sft", "moss-image-sft", "moss_image", "moss_sft"):
+                model_id = MOSS_MODEL_ID
+            elif provider in ("sd15", "realistic_vision", "realistic_vision_v51"):
+                model_id = IMAGE_MODEL_ID
             elif provider in ("qwen", "qwen_image_2.1"):
                 model_id = QWEN_MODEL_REPO
             elif provider in ("mock", "mock_runtime"):
@@ -248,11 +250,13 @@ class ImageService:
                 if not self.config.fallback_enabled:
                     raise
 
-        # 3. Local Diffusers ImageRuntime (LUSTIFY V9 SDXL or Realistic Vision V5.1)
+        # 3. Local Diffusers ImageRuntime (MOSS-Image-SFT, Qwen-Image-2.1, or Realistic Vision V5.1)
         if self.config.provider in (
-            "lustify",
-            "lustify_v9",
-            "sdxl",
+            "moss",
+            "moss_image_sft",
+            "moss-image-sft",
+            "moss_image",
+            "moss_sft",
             "realistic_vision",
             "sd15",
             "qwen",

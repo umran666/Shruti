@@ -38,7 +38,7 @@ def upload_manifest():
         if path.is_dir():
             continue
         relative = path.relative_to(ROOT)
-        if "generated" in relative.parts:
+        if "generated" in relative.parts or relative.name.startswith("evaluation_"):
             continue
         if any(part.startswith(".") for part in relative.parts):
             raise RuntimeError("Hidden files or directories are not allowed in deployed assets.")
@@ -141,7 +141,7 @@ def deploy(publish=False):
     commit = api.upload_folder(
         repo_id=REPO_ID, repo_type="space", folder_path=ROOT,
         allow_patterns=manifest,
-        commit_message="Deploy Shruti Soft Chat: Decoupled ZeroGPU Architecture & SD 1.5 IP-Adapter Production Restore",
+        commit_message="Deploy Shruti Soft Chat: MOSS-Image-SFT Migration on ZeroGPU",
     )
     info = api.space_info(REPO_ID)
     runtime = api.get_space_runtime(REPO_ID)

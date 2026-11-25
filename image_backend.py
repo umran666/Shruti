@@ -1,11 +1,11 @@
-"""Native Diffusers image generation backend for Qwen-Image-2.1 and Realistic Vision V5.1 on ZeroGPU.
+"""Native Diffusers image generation backend for MOSS-Image-SFT, Qwen-Image-2.1, and Realistic Vision V5.1 on ZeroGPU.
 
 Provides:
-- ImageGenerationProvider hierarchy: QwenImage21Provider, RealisticVisionV51Provider, MockImageProvider.
-- Qwen-Image-2.1 Uncensored GGUF DiT (Q8_0) on CUDA with CPU-offloaded Qwen3-VL text encoder (<12 GB peak VRAM).
-- Pure PyTorch GGUF quantization (GGUFQuantizer / GGUFParameter) compatible with Hugging Face ZeroGPU.
-- Native multimodal face crop conditioning via <image1> visual tokens.
-- Selectable fallback hierarchy (auto -> qwen -> sd15 -> mock).
+- ImageGenerationProvider hierarchy: MOSSImageProvider, QwenImage21Provider, RealisticVisionV51Provider, MockImageProvider.
+- OpenMOSS-Team/MOSS-Image-SFT with MOSSLoRALoader (MultiLoRALinear FP32 accumulation), MOSSImageEditPatch (armV5),
+  and optional DiT checkpoint swaps on ZeroGPU large (48 GB) with CPU-offload fallback.
+- Qwen-Image-2.1 Uncensored GGUF DiT (Q8_0) on CUDA with CPU-offloaded Qwen3-VL text encoder.
+- Selectable provider hierarchy (default moss; auto -> qwen -> sd15 -> mock).
 - Session-scoped request-ID idempotency with persistent local registry.
 - Private ephemeral file storage with cryptographic capability-token authorization.
 """
@@ -64,7 +64,251 @@ def get_reference_image_path() -> Path | None:
 # Image Generation Model Constants
 IMAGE_MODEL_ID = "SG161222/Realistic_Vision_V5.1_noVAE"
 VAE_MODEL_ID = "stabilityai/sd-vae-ft-mse"
-LUSTIFY_MODEL_ID = "kkkkk26/lustify_v9"
+MOSS_MODEL_ID = "OpenMOSS-Team/MOSS-Image-SFT"
+
+# Complete MOSS-Image-SFT LoRA, Edit Adapter, and Opt-In Checkpoint Registry
+MOSS_ASSET_REGISTRY: dict[str, dict[str, Any]] = {
+    # Hugging Face LoRAs & Edit Adapter
+    "nsfw_uncensored": {
+        "key": "nsfw_uncensored",
+        "source": "hf",
+        "repo_id": "axiomofmind/Moss-image-nsfw-uncensored-lora",
+        "filename": "pytorch_lora_weights.safetensors",
+        "kind": "lora",
+        "group": "style",
+        "scale": 0.75,
+        "trigger": "moss_xvstyle",
+        "role": "Uncensored NSFW LoRA",
+    },
+    "beauty": {
+        "key": "beauty",
+        "source": "hf",
+        "repo_id": "axiomofmind/Moss-image-beauty-lora",
+        "filename": "pytorch_lora_weights.safetensors",
+        "kind": "lora",
+        "group": "style",
+        "scale": 0.6,
+        "trigger": "moss_beauty_style",
+        "role": "Beauty aesthetic LoRA (prompt-only; incompatible with armV5)",
+    },
+    "armV5": {
+        "key": "armV5",
+        "source": "hf",
+        "repo_id": "akhaliq/MOSS-Image-Edit-HQ",
+        "filename": "weights/armV5/armV5.safetensors",
+        "kind": "edit_lora",
+        "group": "identity",
+        "scale": 0.85,
+        "trigger": "",
+        "role": "Selfie/Identity-Locked Reference Edit LoRA (Picture 1: + ref_latents)",
+    },
+    # Civitai.red Turbo DMD LoRAs (3006599)
+    "turbo_4step_v2_f32": {
+        "key": "turbo_4step_v2_f32",
+        "source": "civitai",
+        "model_id": 3006599,
+        "version_id": 3414934,
+        "file_id": 3307673,
+        "filename": "moss_image_sft_4step_v2.0.safetensors",
+        "kind": "lora",
+        "group": "turbo",
+        "steps": 4,
+        "cfg": 1.0,
+        "uncond_skip_layers": (),
+        "scale": 1.0,
+        "trigger": "",
+        "role": "Primary 4-step F32 DMD Turbo LoRA",
+    },
+    "turbo_4step_v2_bf16": {
+        "key": "turbo_4step_v2_bf16",
+        "source": "civitai",
+        "model_id": 3006599,
+        "version_id": 3414934,
+        "file_id": 3307675,
+        "filename": "moss_image_sft_4_steps_lora_v2_600_avg_rank_72_bf16.safetensors",
+        "kind": "lora",
+        "group": "turbo",
+        "steps": 4,
+        "cfg": 1.0,
+        "uncond_skip_layers": (),
+        "scale": 1.0,
+        "trigger": "",
+        "role": "4-step BF16 dynamic-rank Turbo LoRA",
+    },
+    "turbo_8step_latest_f32": {
+        "key": "turbo_8step_latest_f32",
+        "source": "civitai",
+        "model_id": 3006599,
+        "version_id": 3478963,
+        "file_id": 3384942,
+        "filename": "MOSS_Image_SFT_8_steps_dmd_Latest.safetensors",
+        "kind": "lora",
+        "group": "turbo",
+        "steps": 8,
+        "cfg": 1.0,
+        "uncond_skip_layers": (),
+        "scale": 0.7,
+        "trigger": "",
+        "default": True,
+        "role": "Default 8-step F32 DMD Latest Turbo LoRA",
+    },
+    "turbo_8step_dmd2_f32": {
+        "key": "turbo_8step_dmd2_f32",
+        "source": "civitai",
+        "model_id": 3006599,
+        "version_id": 3420002,
+        "file_id": 3313796,
+        "filename": "lodestones-8-steps-dmd2-lora.safetensors",
+        "kind": "lora",
+        "group": "turbo",
+        "steps": 8,
+        "cfg": 1.0,
+        "uncond_skip_layers": (),
+        "scale": 1.0,
+        "trigger": "",
+        "role": "8-step F32 DMD2 v2 Turbo LoRA",
+    },
+    # Civitai.red Realism Enhancer LoRA (3023438, 41 layers, omits Layer 22)
+    "realism_enhancer": {
+        "key": "realism_enhancer",
+        "source": "civitai",
+        "model_id": 3023438,
+        "version_id": 3433342,
+        "file_id": 3329740,
+        "filename": "Moss-RealismEnhancer-V1.safetensors",
+        "kind": "lora",
+        "group": "realism",
+        "scale": 0.75,
+        "trigger": "",
+        "role": "Realism Enhancer LoRA (41 layers, no L22)",
+    },
+    # Civitai.red Sarcastic TOFU Outfit & Style LoRAs (41 layers, omit Layer 22)
+    "patakha_koli_dress": {
+        "key": "patakha_koli_dress",
+        "source": "civitai",
+        "model_id": 3044092,
+        "version_id": 3460396,
+        "file_id": 3362350,
+        "filename": "Patakha_Koli_Moss_v1.safetensors",
+        "kind": "lora",
+        "group": "outfit",
+        "scale": 0.8,
+        "trigger": "Patakha_Koli_Dress, a Strapless Low Cut Knot Front Indian Style Bandeau Bikini Top Choli paired with a mini Koli Saree",
+        "role": "Sarcastic TOFU Patakha Koli Dress LoRA",
+    },
+    "choli_and_saya": {
+        "key": "choli_and_saya",
+        "source": "civitai",
+        "model_id": 3044232,
+        "version_id": 3460555,
+        "file_id": 3362545,
+        "filename": "Choli_Saya_Moss_v1.safetensors",
+        "kind": "lora",
+        "group": "outfit",
+        "scale": 0.8,
+        "trigger": "Choli_&_Saya, wearing a Choli Indian Style Blouse and a Saya Indian Style Petticoat, Sleeveless",
+        "role": "Sarcastic TOFU Choli & Saya LoRA",
+    },
+    "desi_sensual_vibes": {
+        "key": "desi_sensual_vibes",
+        "source": "civitai",
+        "model_id": 3062590,
+        "version_id": 3485948,
+        "file_id": 3393914,
+        "filename": "Desi_S_Vibes_Moss_v1.safetensors",
+        "kind": "lora",
+        "group": "outfit",
+        "scale": 0.8,
+        "trigger": "Desi_Sensual_Vibes",
+        "role": "Sarcastic TOFU Desi Sensual Vibes LoRA",
+    },
+    "desi_gajra_attire": {
+        "key": "desi_gajra_attire",
+        "source": "civitai",
+        "model_id": 3045754,
+        "version_id": 3462550,
+        "file_id": 3364994,
+        "filename": "Desi_GajraAttire_Moss_v1.safetensors",
+        "kind": "lora",
+        "group": "outfit",
+        "scale": 0.8,
+        "trigger": "Desi_Gajra_Attire, Gajra, Flower Garland, Hair Bun",
+        "role": "Sarcastic TOFU Desi Gajra Attire LoRA",
+    },
+    # Opt-in Full DiT Checkpoints (NOT LoRAs; downloaded only when explicitly selected)
+    "refined_realism_8step_ckpt": {
+        "key": "refined_realism_8step_ckpt",
+        "source": "civitai",
+        "model_id": 3013588,
+        "version_id": 3457856,
+        "file_id": 3359265,
+        "filename": "MOSS_Refined_Realism_bf16_V3_8steps.safetensors",
+        "kind": "checkpoint",
+        "group": "checkpoint",
+        "steps": 8,
+        "cfg": 3.0,
+        "uncond_skip_layers": (22,),
+        "opt_in": True,
+        "role": "Full 378-tensor BF16 DiT Checkpoint Swap (8 steps, CFG=3.0)",
+    },
+    "finalcut_fp16_ckpt": {
+        "key": "finalcut_fp16_ckpt",
+        "source": "civitai",
+        "model_id": 3015709,
+        "version_id": 3423234,
+        "file_id": 3329530,
+        "filename": "moss_image_finalcut_base_sft_fp16.safetensors",
+        "kind": "checkpoint",
+        "group": "checkpoint",
+        "steps": 20,
+        "cfg": 3.0,
+        "uncond_skip_layers": (22,),
+        "opt_in": True,
+        "role": "Full 378-tensor F16->BF16 DiT Checkpoint Swap (20 steps, CFG=3.0)",
+    },
+}
+
+MOSS_ASSET_ALIASES: dict[str, str] = {
+    "nsfw": "nsfw_uncensored",
+    "nsfw_lora": "nsfw_uncensored",
+    "moss_xvstyle": "nsfw_uncensored",
+    "beauty_lora": "beauty",
+    "moss_beauty_style": "beauty",
+    "armv5": "armV5",
+    "arm_v5": "armV5",
+    "edit": "armV5",
+    "turbo4": "turbo_4step_v2_f32",
+    "turbo_4step": "turbo_4step_v2_f32",
+    "3307673": "turbo_4step_v2_f32",
+    "turbo4_bf16": "turbo_4step_v2_bf16",
+    "3307675": "turbo_4step_v2_bf16",
+    "turbo8": "turbo_8step_latest_f32",
+    "turbo_8step": "turbo_8step_latest_f32",
+    "turbo8_latest": "turbo_8step_latest_f32",
+    "3384942": "turbo_8step_latest_f32",
+    "turbo8_dmd2": "turbo_8step_dmd2_f32",
+    "3313796": "turbo_8step_dmd2_f32",
+    "realism": "realism_enhancer",
+    "3023438": "realism_enhancer",
+    "patakha_koli": "patakha_koli_dress",
+    "3044092": "patakha_koli_dress",
+    "choli_saya": "choli_and_saya",
+    "3044232": "choli_and_saya",
+    "desi_sensual": "desi_sensual_vibes",
+    "3062590": "desi_sensual_vibes",
+    "desi_gajra": "desi_gajra_attire",
+    "3045754": "desi_gajra_attire",
+    "3013588": "refined_realism_8step_ckpt",
+    "refined_realism": "refined_realism_8step_ckpt",
+    "3015709": "finalcut_fp16_ckpt",
+    "finalcut": "finalcut_fp16_ckpt",
+}
+
+_MOSS_NSFW_RE = re.compile(
+    r"\b(?:nsfw|topless|nude|nudes|naked|undress\w*|strip\w*|lingerie|bra|panties|"
+    r"boobs|breasts|tits|cleavage|nipples|ass|pussy|boudoir|sheer|bikini|monokini)\b",
+    re.IGNORECASE,
+)
 
 # Qwen-Image-2.1 GGUF Model & Component Specifications
 QWEN_MODEL_REPO = "KasugaiSakura/Qwen-Image-2.1-Uncensored-Abenzerps-GGUF"
@@ -226,31 +470,246 @@ def build_shruti_selfie_prompt(scene_prompt: str) -> str:
     return f"{default_scene}, {identity_anchor}, {selfie_anchor}"
 
 
-def build_lustify_prompt(scene_prompt: str, is_selfie: bool = False) -> str:
-    """Build a concise natural-language SDXL prompt for LUSTIFY V9 (< 77 CLIP tokens)."""
-    clean_scene = " ".join(scene_prompt.strip().split()) if scene_prompt else ""
-    is_generic = clean_scene.lower() in ("", "candid", "candid smartphone selfie", "candid portrait", "selfie")
-    if is_selfie:
-        base = (
-            "candid smartphone selfie of Shruti, young Indian woman in her early 20s, "
-            "dark brown eyes, long dark wavy hair, warm smile, natural skin texture, 35mm photo"
+def _resolve_moss_asset_key(key: str) -> str:
+    clean = (key or "").strip()
+    if clean in MOSS_ASSET_REGISTRY:
+        return clean
+    return MOSS_ASSET_ALIASES.get(clean.lower(), clean)
+
+
+def select_moss_loras(
+    raw_scene: str = "",
+    structured_scene: "StructuredScene | None" = None,
+    *,
+    is_selfie: bool = True,
+    available_assets: dict[str, Any] | set[str] | None = None,
+    identity_mode: str = "auto",
+    checkpoint: str | None = None,
+    lora_preset: str | None = None,
+    loras: list[str | tuple[str, float]] | None = None,
+    has_reference_image: bool | None = None,
+) -> dict[str, Any]:
+    """Select MOSS LoRAs, optional checkpoint swap, CFG, step count, and dimensions."""
+    if available_assets is None:
+        avail_set = {
+            k for k, meta in MOSS_ASSET_REGISTRY.items() if meta.get("kind") != "checkpoint"
+        }
+    else:
+        avail_set = set(available_assets.keys() if isinstance(available_assets, dict) else available_assets)
+
+    has_ref = (get_reference_image_path() is not None) if has_reference_image is None else bool(has_reference_image)
+
+    resolved_ckpt: str | None = None
+    if checkpoint and str(checkpoint).strip().lower() not in ("", "base", "none", "default"):
+        ckpt_key = _resolve_moss_asset_key(str(checkpoint))
+        if ckpt_key not in MOSS_ASSET_REGISTRY or MOSS_ASSET_REGISTRY[ckpt_key].get("kind") != "checkpoint":
+            raise ValueError(f"Unknown MOSS checkpoint '{checkpoint}'")
+        resolved_ckpt = ckpt_key
+
+    preset_key: str | None = None
+    if lora_preset and str(lora_preset).strip():
+        preset_key = _resolve_moss_asset_key(str(lora_preset))
+
+    parsed_scene = structured_scene or parse_structured_scene(raw_scene, is_selfie=is_selfie)
+    raw_lower = (raw_scene or "").lower()
+
+    is_nsfw = (
+        parsed_scene.outfit in (
+            "topless", "nude", "naked", "undressed", "lace lingerie", "lingerie",
+            "bra and panties", "bra", "panties", "bodysuit", "corset", "nightie", "negligee",
         )
-        return base if is_generic else f"{clean_scene}, {base}"
-    base = (
-        "candid photo of Shruti, young Indian woman in her early 20s, "
-        "dark brown eyes, long dark wavy hair, warm smile, realistic skin texture, soft lighting, 35mm photo"
+        or bool(_MOSS_NSFW_RE.search(raw_lower))
+        or preset_key == "nsfw_uncensored"
     )
-    return base if is_generic else f"{clean_scene}, {base}"
+
+    outfit_loras: list[str] = []
+    if parsed_scene.outfit == "patakha koli dress" or preset_key == "patakha_koli_dress" or re.search(
+        r"\b(?:patakha\s*koli|koli\s*(?:dress|saree|sari|choli)|marathi\s+koli)\b", raw_lower
+    ):
+        if "patakha_koli_dress" in avail_set:
+            outfit_loras.append("patakha_koli_dress")
+    if parsed_scene.outfit == "choli and saya" or preset_key == "choli_and_saya" or re.search(
+        r"\b(?:choli\s*(?:&|and)\s*saya|saya\s*(?:&|and)\s*choli|choli\s+saya|saya)\b", raw_lower
+    ):
+        if "choli_and_saya" in avail_set:
+            outfit_loras.append("choli_and_saya")
+    if preset_key == "desi_sensual_vibes" or re.search(
+        r"\b(?:desi[_\s]+sensual(?:\s+vibes?)?|sensual\s+vibes?|(?:sheer|sensual|seductive)\s+(?:\w+\s+){0,3}(?:saree|sari))\b",
+        raw_lower,
+    ):
+        if "desi_sensual_vibes" in avail_set:
+            outfit_loras.append("desi_sensual_vibes")
+    if preset_key == "desi_gajra_attire" or re.search(
+        r"\b(?:gajra|desi[_\s]+gajra(?:\s+attire)?|flower\s+garland|jasmine\s+bun)\b", raw_lower
+    ):
+        if "desi_gajra_attire" in avail_set:
+            outfit_loras.append("desi_gajra_attire")
+
+    id_mode_norm = (identity_mode or "auto").strip().lower()
+    if loras is not None:
+        selected: list[tuple[str, float]] = []
+        seen: set[str] = set()
+        for entry in loras:
+            if isinstance(entry, (tuple, list)):
+                raw_k, raw_scale = entry[0], float(entry[1])
+            else:
+                raw_k, raw_scale = str(entry), None
+            k = _resolve_moss_asset_key(raw_k)
+            if k not in MOSS_ASSET_REGISTRY:
+                raise ValueError(f"Unknown MOSS LoRA key '{raw_k}'")
+            if MOSS_ASSET_REGISTRY[k].get("kind") == "checkpoint":
+                raise ValueError(f"'{k}' is a full DiT checkpoint, not a LoRA; pass via checkpoint=...")
+            scale = float(raw_scale) if raw_scale is not None else float(MOSS_ASSET_REGISTRY[k]["scale"])
+            if k not in seen:
+                selected.append((k, scale))
+                seen.add(k)
+        if "armV5" in seen and "beauty" in seen:
+            raise ValueError("Cannot stack armV5 with Beauty LoRA ('beauty'): causes reference clothing/background bleed.")
+        if resolved_ckpt and any(MOSS_ASSET_REGISTRY[k].get("group") == "turbo" for k, _ in selected):
+            raise ValueError("Cannot stack DMD Turbo LoRAs onto swapped full checkpoints.")
+        use_arm_v5 = ("armV5" in seen) or (id_mode_norm in ("armv5", "edit", "identity_locked") and has_ref and resolved_ckpt is None)
+        if use_arm_v5 and "beauty" in seen:
+            raise ValueError("Cannot stack armV5 with Beauty LoRA ('beauty'): causes reference clothing/background bleed.")
+    else:
+        if id_mode_norm in ("armv5", "edit", "identity_locked"):
+            if preset_key == "beauty":
+                raise ValueError("Cannot stack armV5 with Beauty LoRA ('beauty'): causes reference clothing/background bleed.")
+            use_arm_v5 = ("armV5" in avail_set) and has_ref and (resolved_ckpt is None)
+        elif id_mode_norm == "auto":
+            use_arm_v5 = (
+                bool(is_selfie)
+                and not is_nsfw
+                and not outfit_loras
+                and resolved_ckpt is None
+                and ("armV5" in avail_set)
+                and has_ref
+            )
+        else:
+            use_arm_v5 = False
+
+        turbo_key = "turbo_8step_latest_f32"
+        if preset_key and preset_key in MOSS_ASSET_REGISTRY and MOSS_ASSET_REGISTRY[preset_key].get("group") == "turbo":
+            if resolved_ckpt is not None:
+                raise ValueError("Cannot stack DMD Turbo LoRAs onto swapped full checkpoints.")
+            turbo_key = preset_key
+
+        selected = []
+        if use_arm_v5:
+            selected.append(("armV5", float(MOSS_ASSET_REGISTRY["armV5"]["scale"])))
+            if turbo_key in avail_set:
+                selected.append((turbo_key, 0.7))
+            if "realism_enhancer" in avail_set:
+                selected.append(("realism_enhancer", 0.7))
+        else:
+            if resolved_ckpt is None and turbo_key in avail_set:
+                selected.append((turbo_key, float(MOSS_ASSET_REGISTRY[turbo_key]["scale"])))
+            if "realism_enhancer" in avail_set:
+                selected.append(("realism_enhancer", float(MOSS_ASSET_REGISTRY["realism_enhancer"]["scale"])))
+            if is_nsfw:
+                if "nsfw_uncensored" in avail_set:
+                    selected.append(("nsfw_uncensored", float(MOSS_ASSET_REGISTRY["nsfw_uncensored"]["scale"])))
+            else:
+                if "beauty" in avail_set:
+                    selected.append(("beauty", float(MOSS_ASSET_REGISTRY["beauty"]["scale"])))
+            for ok in outfit_loras:
+                if all(k != ok for k, _ in selected):
+                    selected.append((ok, float(MOSS_ASSET_REGISTRY[ok]["scale"])))
+            if preset_key and preset_key in avail_set and MOSS_ASSET_REGISTRY[preset_key].get("kind") == "lora":
+                if all(k != preset_key for k, _ in selected):
+                    selected.append((preset_key, float(MOSS_ASSET_REGISTRY[preset_key]["scale"])))
+
+    active_turbo = next(
+        (k for k, _ in selected if MOSS_ASSET_REGISTRY[k].get("group") == "turbo"),
+        None,
+    )
+    if resolved_ckpt is not None:
+        ckpt_meta = MOSS_ASSET_REGISTRY[resolved_ckpt]
+        steps = int(ckpt_meta["steps"])
+        cfg = float(ckpt_meta["cfg"])
+        skip_layers = tuple(ckpt_meta["uncond_skip_layers"])
+    elif active_turbo is not None:
+        turbo_meta = MOSS_ASSET_REGISTRY[active_turbo]
+        steps = int(turbo_meta["steps"])
+        cfg = float(turbo_meta["cfg"])
+        skip_layers = tuple(turbo_meta["uncond_skip_layers"])
+    else:
+        steps = 30
+        cfg = 3.0
+        skip_layers = (22,)
+
+    triggers: list[str] = []
+    for k, _ in selected:
+        trig = str(MOSS_ASSET_REGISTRY[k].get("trigger", "")).strip()
+        if trig and trig not in triggers:
+            triggers.append(trig)
+
+    effective_mode = "armV5" if use_arm_v5 else "prompt_only"
+    width, height = (1024, 1024) if use_arm_v5 else (832, 1216)
+
+    return {
+        "identity_mode": effective_mode,
+        "loras": selected,
+        "checkpoint": resolved_ckpt,
+        "steps": steps,
+        "guidance_scale": cfg,
+        "uncond_skip_layers": skip_layers,
+        "width": width,
+        "height": height,
+        "is_nsfw": is_nsfw,
+        "outfit_loras": outfit_loras,
+        "triggers": triggers,
+        "outfit": parsed_scene.outfit,
+    }
 
 
-def build_lustify_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
-    """Concise SDXL negative prompt keeping CLIP encoding safely within 77 tokens."""
-    del is_selfie, scene
-    return (
-        "ugly, deformed face, distorted eyes, bad anatomy, bad proportions, "
-        "extra fingers, malformed hands, low quality, blurry, plastic skin, waxy skin, "
-        "cartoon, anime, 3d render, watermark, text, out of frame"
-    )
+def build_moss_prompt(
+    scene_prompt: str,
+    is_selfie: bool = False,
+    *,
+    identity_mode: str = "prompt_only",
+    active_loras: list[str] | list[tuple[str, float]] | None = None,
+    outfit: str | None = None,
+) -> str:
+    """Build natural-language prompt for MOSS-Image-SFT with active LoRA triggers."""
+    clean_scene = " ".join(scene_prompt.strip().split()) if scene_prompt else ""
+    triggers: list[str] = []
+    for entry in (active_loras or ()):
+        key = entry[0] if isinstance(entry, (tuple, list)) else str(entry)
+        key = _resolve_moss_asset_key(key)
+        meta = MOSS_ASSET_REGISTRY.get(key)
+        if meta:
+            trig = str(meta.get("trigger", "")).strip()
+            if trig and trig not in triggers:
+                triggers.append(trig)
+
+    if identity_mode == "armV5":
+        photo_kind = "smartphone selfie" if is_selfie else "photo"
+        scene_clause = f"; {clean_scene}" if clean_scene else ""
+        body = (
+            f"A candid photorealistic {photo_kind} of the exact same young South Asian woman from Picture 1, "
+            f"keeping her face, eyes, and features identical{scene_clause}, {SHRUTI_IDENTITY_PROMPT}"
+        )
+    else:
+        framing_extra = ", waist-up framing" if outfit in ("topless", "nude") else ""
+        style_block = SHRUTI_SELFIE_STYLE_PROMPT if is_selfie else SHRUTI_PHOTO_STYLE_PROMPT
+        if clean_scene:
+            body = f"{SHRUTI_IDENTITY_PROMPT}, {clean_scene}{framing_extra}, {style_block}"
+        else:
+            body = f"{SHRUTI_IDENTITY_PROMPT}{framing_extra}, {style_block}"
+
+    if triggers:
+        return f"{', '.join(triggers)}, {body}"
+    return body
+
+
+def build_moss_negative_prompt(guidance_scale: float = 1.0, is_selfie: bool = True, scene: str = "") -> str:
+    """Return empty negative prompt for CFG=1.0 Turbo DMD, or SHRUTI_NEGATIVE_PROMPT for CFG>1.0."""
+    del scene
+    if guidance_scale <= 1.0:
+        return ""
+    if is_selfie:
+        return f"{SHRUTI_NEGATIVE_PROMPT}, {SELFIE_NEGATIVE_PROMPT}"
+    return SHRUTI_NEGATIVE_PROMPT
 
 
 def build_shruti_negative_prompt(is_selfie: bool = True, scene: str = "") -> str:
@@ -583,6 +1042,13 @@ def parse_structured_scene(
         lower,
     ):
         outfit = "nude"
+    elif re.search(
+        r"\b(?:patakha\s*koli(?:\s+(?:dress|saree|sari|choli))?|koli\s+(?:dress|saree|sari|choli)|marathi\s+koli)\b",
+        lower,
+    ):
+        outfit = "patakha koli dress"
+    elif re.search(r"\b(?:choli\s*(?:&|and)\s*saya|saya\s*(?:&|and)\s*choli|choli\s+saya|saya)\b", lower):
+        outfit = "choli and saya"
     elif re.search(r"\b(?:red\s+sa(?:ree|ri))\b", lower):
         outfit, color = "saree", "red"
     elif m := re.search(r"\b(\w+)\s+sa(?:ree|ri)\b", lower):
@@ -749,6 +1215,8 @@ def parse_structured_scene(
     all_known_patterns = [
         r"\b(?:send(?:\s+me)?(?:\s+(?:a|an|your|ur))?|can\s+you\s+(?:take|send)(?:\s+(?:a|an|your|ur))?|take(?:\s+(?:a|an|your|ur))?|generate(?:\s+(?:an?|your))?\s+image\s+of|i\s+want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|i\s+wanna\s+see(?:\s+(?:a|an|you|your|ur))?|wanna\s+see(?:\s+(?:a|an|you|your|ur))?|can\s+i\s+see(?:\s+(?:a|an|you|your|ur))?|let\s+me\s+see(?:\s+(?:a|an|you|your|ur))?|show\s+me(?:\s+(?:a|an|you|your|ur))?|give\s+me(?:\s+(?:a|an|you|your|ur))?|drop(?:\s+(?:a|an|you|your|ur))?|your\s+photo|selfie\s+of\s+you|pic\s+of\s+yourself|picture\s+of\s+you|photo\s+of\s+you|selfies?|portraits?|photos?|pictures?|pics?)\b",
         r"\b(?:85mm\s*(?:portrait\s*lens|lens)?|35mm\s*(?:natural\s*photography\s*lens|lens)?|close-up\s+smartphone\s+camera|smartphone\s*camera|smartphone)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:patakha\s*koli(?:\s+(?:dress|saree|sari|choli))?|koli\s+(?:dress|saree|sari|choli)|marathi\s+koli)\b",
+        r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:choli\s*(?:&|and)\s*saya|saya\s*(?:&|and)\s*choli|choli\s+saya|saya)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:red|green|blue|yellow|pink|purple|black|white|gold|golden|emerald|maroon|orange|traditional)\s+sa(?:ree|ri)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?sa(?:ree|ri)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:(\w+)\s+)?(?:bikinis?|swimwears?|swimsuits?|bathing\s+suits?|monokinis?)\b",
@@ -904,7 +1372,17 @@ def enrich_scene_prompt(user_text: str, is_selfie: bool | None = None) -> tuple[
 
     # Attire
     if scene_obj.outfit:
-        if scene_obj.outfit == "saree":
+        if scene_obj.outfit == "patakha koli dress":
+            col_str = f"{scene_obj.color} " if scene_obj.color else ""
+            components.append(
+                f"wearing a {col_str}Patakha Koli dress, traditional Marathi Koli bandeau choli and mini Koli saree"
+            )
+        elif scene_obj.outfit == "choli and saya":
+            col_str = f"{scene_obj.color} " if scene_obj.color else ""
+            components.append(
+                f"wearing a {col_str}traditional sleeveless Indian choli blouse and draped saya petticoat"
+            )
+        elif scene_obj.outfit == "saree":
             if scene_obj.color:
                 components.append(
                     f"wearing a beautiful elegant {scene_obj.color} saree with rich gold border details, "
@@ -1358,15 +1836,1058 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         return image, metadata
 
 
-class LustifySDXLProvider(ImageGenerationProvider):
-    """Encapsulates LUSTIFY V9 (SDXL 1.0) Diffusers pipeline without IP-Adapter constraints."""
+def normalize_civitai_url(url: str) -> str:
+    """Rewrite exact/subdomain civitai.com URLs to civitai.red without touching unrelated domains."""
+    from urllib.parse import urlparse, urlunparse
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == "civitai.com":
+        new_host = "civitai.red"
+    elif host.endswith(".civitai.com"):
+        new_host = host[: -len("civitai.com")] + "civitai.red"
+    else:
+        return url
+
+    auth = ""
+    if parsed.username is not None:
+        auth = parsed.username
+        if parsed.password is not None:
+            auth = f"{auth}:{parsed.password}"
+        auth = f"{auth}@"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return urlunparse(parsed._replace(netloc=f"{auth}{new_host}{port}"))
+
+
+def is_allowed_civitai_auth_url(url: str) -> bool:
+    """Return True only for HTTPS requests to civitai.red / civitai.com or their subdomains."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host in ("civitai.red", "civitai.com")
+        or host.endswith((".civitai.red", ".civitai.com"))
+    )
+
+
+def validate_safetensors_file(
+    path: str | Path,
+    expected_bytes: int | None = None,
+    min_bytes: int = 1024,
+) -> tuple[bool, str]:
+    """Validate safetensors header magic/length and optional expected byte-size tolerance."""
+    p = Path(path)
+    if not p.is_file():
+        return False, "missing"
+    size = p.stat().st_size
+    if size < min_bytes:
+        return False, f"too_small:{size}"
+    if expected_bytes and abs(size - expected_bytes) > max(4096, int(expected_bytes * 0.02)):
+        return False, f"size_mismatch:{size}!={expected_bytes}"
+    with open(p, "rb") as f:
+        head = f.read(16)
+    if len(head) < 16 or head.lstrip().startswith(b"<"):
+        return False, f"invalid_header_or_html:{head[:8]!r}"
+    header_len = int.from_bytes(head[:8], "little")
+    if header_len < 2 or header_len > 100_000_000 or head[8:9] != b"{":
+        return False, f"bad_safetensors_header_len:{header_len}"
+    return True, f"ok:{size}"
+
+
+def download_civitai_artifact(
+    item: dict[str, Any],
+    cache_dir: str | Path,
+    *,
+    client: Any = None,
+    api_key: str | None = None,
+    expected_bytes: int | None = None,
+    min_bytes: int = 1024,
+) -> Path:
+    """Download a Civitai artifact with strict HTTPS host checks and redirect auth stripping."""
+    from urllib.parse import urljoin, urlparse
+
+    import httpx
+
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+    item_key = str(item.get("key", "artifact"))
+    model_id = item["model_id"]
+    version_id = item["version_id"]
+    file_id = item["file_id"]
+    filename = item["filename"]
+    dest = cache_path / f"{model_id}_{version_id}_{file_id}_{filename}"
+
+    ok_existing, _ = validate_safetensors_file(dest, expected_bytes=expected_bytes, min_bytes=min_bytes)
+    if ok_existing:
+        return dest
+
+    key = (api_key if api_key is not None else os.environ.get("CIVITAI_API_KEY", "")).strip()
+    if not key:
+        raise RuntimeError(
+            f"CIVITAI_API_KEY is missing while downloading Civitai asset '{item_key}' ({model_id}/{file_id})"
+        )
+
+    raw_url = str(item.get("url") or f"https://civitai.red/api/download/models/{version_id}?fileId={file_id}")
+    curr_url = normalize_civitai_url(raw_url)
+    part = dest.with_suffix(".safetensors.part")
+    part.unlink(missing_ok=True)
+
+    owns_client = client is None
+    http_client = client or httpx.Client(follow_redirects=False, timeout=httpx.Timeout(120.0, connect=30.0))
+    resp_stream = None
+    try:
+        for _hop in range(10):
+            parsed = urlparse(curr_url)
+            if parsed.scheme != "https":
+                raise RuntimeError(
+                    f"Refusing non-HTTPS Civitai download URL for '{item_key}' ({parsed.scheme}://{parsed.netloc})"
+                )
+            headers: dict[str, str] = {"User-Agent": "Shruti-MOSS-Runtime/1.0"}
+            if is_allowed_civitai_auth_url(curr_url):
+                headers["Authorization"] = f"Bearer {key}"
+
+            req = http_client.build_request("GET", curr_url, headers=headers)
+            resp = http_client.send(req, stream=True)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location", "")
+                resp.close()
+                if not loc:
+                    raise RuntimeError(f"Empty redirect location for '{item_key}' from {parsed.netloc}")
+                next_url = urljoin(curr_url, loc)
+                if "/login" in urlparse(next_url).path.lower():
+                    raise RuntimeError(
+                        f"Civitai authentication rejected (redirected to /login) for '{item_key}' ({model_id}/{file_id})"
+                    )
+                curr_url = normalize_civitai_url(next_url)
+                continue
+            if resp.status_code != 200:
+                resp.close()
+                raise RuntimeError(
+                    f"HTTP {resp.status_code} downloading '{item_key}' from {parsed.netloc}"
+                )
+            resp_stream = resp
+            break
+
+        if resp_stream is None:
+            raise RuntimeError(f"Exceeded max redirects downloading '{item_key}'")
+
+        try:
+            with open(part, "wb") as f_out:
+                for chunk in resp_stream.iter_bytes(chunk_size=1024 * 1024):
+                    f_out.write(chunk)
+        finally:
+            resp_stream.close()
+
+        ok_new, reason_new = validate_safetensors_file(part, expected_bytes=expected_bytes, min_bytes=min_bytes)
+        if not ok_new:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"Downloaded file failed safetensors validation for '{item_key}': {reason_new}")
+        part.replace(dest)
+        return dest
+    finally:
+        if owns_client:
+            http_client.close()
+
+
+def resolve_moss_assets(
+    asset_keys: list[str] | set[str] | None = None,
+    *,
+    include_checkpoints: list[str] | set[str] | None = None,
+    cache_root: str | Path | None = None,
+    require_civitai: bool | None = None,
+    client: Any = None,
+) -> dict[str, Path]:
+    """Resolve HF and Civitai MOSS assets, degrading gracefully to HF-only if CIVITAI_API_KEY is absent."""
+    from huggingface_hub import hf_hub_download
+
+    hf_root = Path(cache_root or os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    civitai_dir = hf_root / "civitai_moss_assets"
+    civitai_dir.mkdir(parents=True, exist_ok=True)
+
+    req_civitai = (
+        os.environ.get("MOSS_REQUIRE_CIVITAI", "").strip().lower() in ("1", "true", "yes")
+        if require_civitai is None
+        else bool(require_civitai)
+    )
+
+    desired_keys: list[str] = []
+    if asset_keys is None:
+        desired_keys = [k for k, m in MOSS_ASSET_REGISTRY.items() if not m.get("opt_in")]
+    else:
+        desired_keys = [_resolve_moss_asset_key(k) for k in asset_keys]
+
+    env_ckpt = os.environ.get("MOSS_CHECKPOINT", "").strip()
+    extra_ckpts = list(include_checkpoints or ())
+    if env_ckpt and env_ckpt.lower() not in ("base", "none", "default"):
+        extra_ckpts.append(env_ckpt)
+    for ck in extra_ckpts:
+        rk = _resolve_moss_asset_key(ck)
+        if rk in MOSS_ASSET_REGISTRY and rk not in desired_keys:
+            desired_keys.append(rk)
+
+    resolved: dict[str, Path] = {}
+    api_key = os.environ.get("CIVITAI_API_KEY", "").strip()
+
+    for key in desired_keys:
+        meta = MOSS_ASSET_REGISTRY.get(key)
+        if not meta:
+            continue
+        if meta["source"] == "hf":
+            try:
+                p = Path(hf_hub_download(repo_id=meta["repo_id"], filename=meta["filename"]))
+                if p.is_file():
+                    resolved[key] = p
+            except Exception as exc:
+                LOGGER.warning("Could not resolve HF MOSS asset '%s' (%s): %s", key, meta["repo_id"], exc)
+        elif meta["source"] == "civitai":
+            dest = civitai_dir / f"{meta['model_id']}_{meta['version_id']}_{meta['file_id']}_{meta['filename']}"
+            ok_cached, _ = validate_safetensors_file(dest)
+            if ok_cached:
+                resolved[key] = dest
+                continue
+            if not api_key:
+                if req_civitai:
+                    raise RuntimeError(
+                        f"CIVITAI_API_KEY is required (MOSS_REQUIRE_CIVITAI=true) for missing asset '{key}'"
+                    )
+                LOGGER.warning(
+                    "CIVITAI_API_KEY not set and Civitai asset '%s' not cached; skipping for HF-only mode.",
+                    key,
+                )
+                continue
+            try:
+                resolved[key] = download_civitai_artifact(meta, civitai_dir, client=client, api_key=api_key)
+            except Exception as exc:
+                if req_civitai:
+                    raise
+                LOGGER.warning("Failed to download Civitai asset '%s'; skipping: %s", key, exc)
+
+    return resolved
+
+
+_MOSS_LORA_TARGETS = ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
+_MOSS_LORA_KEY_RE = re.compile(
+    r"^(?:base_model\.model\.)?(?:transformer\.|diffusion_model\.)?"
+    r"layers\.(\d+)\.proj\.(q|k|v|o|ffn_up_gate|ffn_down)\."
+    r"(lora_A\.weight|lora_B\.weight|lora_down\.weight|lora_up\.weight|alpha)$"
+)
+_NNModuleBase = torch.nn.Module if torch is not None else object
+
+
+class _LoRAAdapter(_NNModuleBase):
+    """Single low-rank adapter module storing frozen down/up projections."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int,
+        alpha: float,
+        scale: float,
+        dtype: Any,
+        down_w: Any,
+        up_w: Any,
+    ):
+        import torch as _torch
+        from torch import nn
+
+        super().__init__()
+        self.rank = int(rank)
+        self.alpha = float(alpha)
+        self.scale = float(scale)
+        self.down = nn.Linear(in_features, self.rank, bias=False, dtype=dtype)
+        self.up = nn.Linear(self.rank, out_features, bias=False, dtype=dtype)
+        with _torch.no_grad():
+            self.down.weight.copy_(down_w.to(dtype))
+            self.up.weight.copy_(up_w.to(dtype))
+        self.requires_grad_(False)
+
+
+class MultiLoRALinear(_NNModuleBase):
+    """Multi-adapter wrapper around nn.Linear preserving .weight and accumulating deltas in FP32."""
+
+    def __init__(self, base: Any):
+        super().__init__()
+        from torch import nn
+
+        self.base = base
+        self.base.requires_grad_(False)
+        self.adapters = nn.ModuleDict()
+        self._order: list[str] = []
+
+    @property
+    def weight(self):
+        return self.base.weight
+
+    @property
+    def bias(self):
+        return getattr(self.base, "bias", None)
+
+    @property
+    def in_features(self) -> int:
+        return self.base.in_features
+
+    @property
+    def out_features(self) -> int:
+        return self.base.out_features
+
+    def add_adapter(self, name: str, adapter: _LoRAAdapter) -> None:
+        self.adapters[name] = adapter
+        if name not in self._order:
+            self._order.append(name)
+
+    def remove_adapter(self, name: str) -> None:
+        if name in self.adapters:
+            del self.adapters[name]
+        if name in self._order:
+            self._order.remove(name)
+
+    def forward(self, x: Any) -> Any:
+        import torch as _torch
+
+        out = self.base(x)
+        if not self._order:
+            return out
+        acc = None
+        for name in self._order:
+            adapter = self.adapters[name]
+            if adapter.scale == 0.0:
+                continue
+            w_dtype = adapter.down.weight.dtype
+            x_in = x if x.dtype == w_dtype else x.to(w_dtype)
+            delta = adapter.up(adapter.down(x_in)) * (adapter.scale * adapter.alpha / adapter.rank)
+            delta_f32 = delta if delta.dtype == _torch.float32 else delta.float()
+            acc = delta_f32 if acc is None else (acc + delta_f32)
+        if acc is None:
+            return out
+        return out + acc.to(out.dtype)
+
+
+class MOSSLoRALoader:
+    """Unified MOSS DiT LoRA loader supporting all 4 schemas, dynamic ranks, and omitted Layer 22."""
+
+    @staticmethod
+    def parse_lora_state_dict(path: str | Path) -> tuple[dict[tuple[int, str], dict[str, Any]], dict[str, Any]]:
+        from safetensors.torch import load_file
+
+        sd = load_file(str(path), device="cpu")
+        grouped: dict[tuple[int, str], dict[str, Any]] = {}
+        prefixes: set[str] = set()
+        key_styles: set[str] = set()
+        has_alpha_keys = False
+        dtypes: set[str] = set()
+        ranks: set[int] = set()
+        layers_seen: set[int] = set()
+        unmatched: list[str] = []
+
+        for k, t in sd.items():
+            m = _MOSS_LORA_KEY_RE.match(k)
+            if not m:
+                unmatched.append(k)
+                continue
+            if "transformer." in k:
+                prefixes.add("transformer.")
+            elif "diffusion_model." in k:
+                prefixes.add("diffusion_model.")
+            else:
+                prefixes.add("<none>")
+
+            layer_idx = int(m.group(1))
+            mod_name = m.group(2)
+            leaf = m.group(3)
+            layers_seen.add(layer_idx)
+            slot = grouped.setdefault((layer_idx, mod_name), {})
+            if leaf in ("lora_A.weight", "lora_down.weight"):
+                key_styles.add("lora_A/B" if leaf.startswith("lora_A") else "lora_down/up")
+                slot["down"] = t
+                dtypes.add(str(t.dtype).replace("torch.", ""))
+                ranks.add(int(t.shape[0]))
+            elif leaf in ("lora_B.weight", "lora_up.weight"):
+                slot["up"] = t
+                dtypes.add(str(t.dtype).replace("torch.", ""))
+            elif leaf == "alpha":
+                has_alpha_keys = True
+                slot["alpha"] = float(t.item())
+
+        if not grouped:
+            raise RuntimeError(f"No matching MOSS LoRA keys found in {path}; unmatched sample: {unmatched[:5]}")
+
+        for slot in grouped.values():
+            if "down" not in slot or "up" not in slot:
+                raise RuntimeError(f"Incomplete LoRA pair in {path}: {list(slot.keys())}")
+            if "alpha" not in slot:
+                slot["alpha"] = float(slot["down"].shape[0])
+
+        missing_layers = sorted(set(range(42)) - layers_seen)
+        meta = {
+            "path": str(path),
+            "tensor_count": len(sd),
+            "module_pairs": len(grouped),
+            "prefixes": sorted(prefixes),
+            "key_styles": sorted(key_styles),
+            "has_alpha_keys": has_alpha_keys,
+            "dtypes": sorted(dtypes),
+            "ranks_min": min(ranks),
+            "ranks_max": max(ranks),
+            "ranks_unique": sorted(ranks),
+            "layers_present_count": len(layers_seen),
+            "missing_layers": missing_layers,
+            "unmatched_count": len(unmatched),
+            "unmatched_sample": unmatched[:5],
+        }
+        return grouped, meta
+
+    @staticmethod
+    def attach(transformer: Any, name: str, path: str | Path, scale: float = 1.0) -> dict[str, Any]:
+        grouped, meta = MOSSLoRALoader.parse_lora_state_dict(path)
+        num_layers = len(transformer.layers)
+        bad_layers = sorted({idx for (idx, _) in grouped if idx < 0 or idx >= num_layers})
+        if bad_layers:
+            LOGGER.warning(
+                "LoRA '%s' targets out-of-range layer indices %s (transformer has %d layers)",
+                name,
+                bad_layers,
+                num_layers,
+            )
+            raise ValueError(
+                f"LoRA '{name}' targets out-of-range layer indices {bad_layers} for {num_layers}-layer transformer"
+            )
+
+        attached_count = 0
+        skipped_absent = 0
+        for layer_idx, layer in enumerate(transformer.layers):
+            for mod in _MOSS_LORA_TARGETS:
+                pair = grouped.get((layer_idx, mod))
+                if pair is None:
+                    skipped_absent += 1
+                    continue
+                cur = layer.proj[mod]
+                if not isinstance(cur, MultiLoRALinear):
+                    cur = MultiLoRALinear(cur)
+                    layer.proj[mod] = cur
+                down_w = pair["down"]
+                up_w = pair["up"]
+                rank = int(down_w.shape[0])
+                in_f = int(down_w.shape[1])
+                out_f = int(up_w.shape[0])
+                if in_f != cur.in_features or out_f != cur.out_features:
+                    raise RuntimeError(
+                        f"Shape mismatch at layer {layer_idx}.{mod}: LoRA ({out_f}, {in_f}) vs base ({cur.out_features}, {cur.in_features})"
+                    )
+                adapter = _LoRAAdapter(
+                    in_features=in_f,
+                    out_features=out_f,
+                    rank=rank,
+                    alpha=pair["alpha"],
+                    scale=scale,
+                    dtype=down_w.dtype,
+                    down_w=down_w,
+                    up_w=up_w,
+                ).to(cur.base.weight.device)
+                cur.add_adapter(name, adapter)
+                attached_count += 1
+
+        meta["attached_modules"] = attached_count
+        meta["skipped_absent_slots"] = skipped_absent
+        meta["scale"] = scale
+        return meta
+
+    @staticmethod
+    def detach(transformer: Any, name: str) -> None:
+        for layer in transformer.layers:
+            for mod in _MOSS_LORA_TARGETS:
+                cur = layer.proj[mod]
+                if isinstance(cur, MultiLoRALinear):
+                    cur.remove_adapter(name)
+                    if len(cur.adapters) == 0:
+                        layer.proj[mod] = cur.base
+
+    @staticmethod
+    def detach_all(transformer: Any) -> None:
+        import torch as _torch
+
+        for layer in transformer.layers:
+            for mod in _MOSS_LORA_TARGETS:
+                cur = layer.proj[mod]
+                if isinstance(cur, MultiLoRALinear):
+                    layer.proj[mod] = cur.base
+        if _torch is not None and _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+
+
+def swap_transformer_checkpoint(
+    pipe: Any,
+    ckpt_path: str | Path,
+    target_dtype: Any = None,
+) -> dict[str, Any]:
+    """Swap MOSSImageTransformer weights from a full ComfyUI/diffusers checkpoint safetensors file."""
+    import torch as _torch
+    from safetensors.torch import load_file
+
+    dtype_target = target_dtype if target_dtype is not None else _torch.bfloat16
+    MOSSLoRALoader.detach_all(pipe.transformer)
+    raw_sd = load_file(str(ckpt_path), device="cpu")
+    expected_keys = set(pipe.transformer.state_dict().keys())
+    mapped: dict[str, Any] = {}
+    prefixes_seen: set[str] = set()
+    orig_dtypes: set[str] = set()
+    qkv_split_count = 0
+
+    for k, v in raw_sd.items():
+        orig_dtypes.add(str(v.dtype).replace("torch.", ""))
+        if k.startswith("model.diffusion_model."):
+            prefixes_seen.add("model.diffusion_model.")
+            nk = k[len("model.diffusion_model.") :]
+        elif k.startswith("diffusion_model."):
+            prefixes_seen.add("diffusion_model.")
+            nk = k[len("diffusion_model.") :]
+        elif k.startswith("transformer."):
+            prefixes_seen.add("transformer.")
+            nk = k[len("transformer.") :]
+        else:
+            prefixes_seen.add("<none>")
+            nk = k
+
+        val = v.to(dtype_target) if v.is_floating_point() and v.dtype != dtype_target else v
+        if nk.endswith(".proj.qkv.weight") and nk not in expected_keys:
+            base_k = nk[: -len(".qkv.weight")]
+            q_w, k_w, v_w = val.chunk(3, dim=0)
+            mapped[f"{base_k}.q.weight"] = q_w.contiguous()
+            mapped[f"{base_k}.k.weight"] = k_w.contiguous()
+            mapped[f"{base_k}.v.weight"] = v_w.contiguous()
+            qkv_split_count += 1
+        else:
+            mapped[nk] = val
+
+    if "rope.bands" in expected_keys and "rope.bands" not in mapped:
+        mapped["rope.bands"] = pipe.transformer.rope._default_bands(_torch.device("cpu"))
+
+    missing = sorted(expected_keys - set(mapped.keys()))
+    unexpected = sorted(set(mapped.keys()) - expected_keys)
+    if missing or unexpected:
+        raise RuntimeError(f"Checkpoint key mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+
+    pipe.transformer.load_state_dict(mapped, strict=True)
+    return {
+        "ckpt_path": str(ckpt_path),
+        "raw_tensor_count": len(raw_sd),
+        "loaded_tensor_count": len(mapped),
+        "qkv_fused_layers_split": qkv_split_count,
+        "prefixes": sorted(prefixes_seen),
+        "orig_dtypes": sorted(orig_dtypes),
+        "loaded_dtype": str(dtype_target).replace("torch.", ""),
+    }
+
+
+def restore_base_transformer(pipe: Any, sft_dir: str | Path) -> None:
+    """Restore base OpenMOSS-Team/MOSS-Image-SFT transformer weights from snapshot shards."""
+    from safetensors.torch import load_file
+
+    MOSSLoRALoader.detach_all(pipe.transformer)
+    tr_dir = Path(sft_dir) / "transformer"
+    merged: dict[str, Any] = {}
+    for shard in sorted(tr_dir.glob("*.safetensors")):
+        merged.update(load_file(str(shard), device="cpu"))
+    if not merged:
+        raise RuntimeError(f"No transformer safetensors shards found in {tr_dir}")
+    pipe.transformer.load_state_dict(merged, strict=True)
+
+
+class MOSSImageEditPatch:
+    """Self-contained Qwen3.5-VL Picture 1: + ref_latents RoPE r-axis edit patch (install/uninstall)."""
+
+    def __init__(
+        self,
+        pipe: Any,
+        vlm_max_pixels: int = 262144,
+        control_image_max_pixels: int = 524288,
+        img_proc: Any = None,
+    ):
+        self.pipe = pipe
+        self.vlm_max_pixels = vlm_max_pixels
+        self.control_image_max_pixels = control_image_max_pixels
+        if img_proc is not None:
+            self.img_proc = img_proc
+        else:
+            from transformers import Qwen2VLImageProcessor
+
+            self.img_proc = Qwen2VLImageProcessor(
+                size={"longest_edge": 16777216, "shortest_edge": 65536},
+                patch_size=16,
+                temporal_patch_size=2,
+                merge_size=2,
+                image_mean=[0.5, 0.5, 0.5],
+                image_std=[0.5, 0.5, 0.5],
+            )
+        self._installed = False
+        self._orig_tr_forward = None
+        self._orig_block_forwards: list[Any] = []
+
+    @staticmethod
+    def _resize_to_area(pil_img: Image.Image, max_pixels: int, mult: int = 1, min_edge: int = 32) -> Image.Image:
+        rgb = pil_img.convert("RGB")
+        w, h = rgb.size
+        area = w * h
+        scale = 1.0 if area <= max_pixels else (max_pixels / float(area)) ** 0.5
+        nw = max(min_edge, int(round(w * scale)))
+        nh = max(min_edge, int(round(h * scale)))
+        if mult > 1:
+            nw = max(mult, (nw // mult) * mult)
+            nh = max(mult, (nh // mult) * mult)
+            while nw * nh > max_pixels and (nw > mult or nh > mult):
+                if nw >= nh and nw > mult:
+                    nw -= mult
+                elif nh > mult:
+                    nh -= mult
+                else:
+                    break
+        if (nw, nh) == (w, h):
+            return rgb
+        return rgb.resize((nw, nh), Image.Resampling.BICUBIC)
+
+    def encode_prompt_with_refs(self, prompt: str, ref_images: list[Image.Image]) -> tuple[Any, Any]:
+        import torch as _torch
+
+        vlm_imgs = [self._resize_to_area(im, self.vlm_max_pixels, mult=1, min_edge=32) for im in ref_images]
+        pixels = self.img_proc(images=vlm_imgs, return_tensors="pt")
+        grid = pixels["image_grid_thw"]
+        counts = (grid.prod(-1) // (self.img_proc.merge_size ** 2)).tolist()
+        prefix = "".join(
+            f"Picture {i + 1}: <|vision_start|>{'<|image_pad|>' * n}<|vision_end|>"
+            for i, n in enumerate(counts)
+        )
+        formatted = self.pipe.tokenizer.apply_chat_template(
+            [{"role": "user", "content": prefix + prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        )
+        tok = self.pipe.tokenizer(formatted, return_tensors="pt", truncation=False)
+        input_ids = tok["input_ids"]
+        image_token_id = int(self.pipe.text_encoder.config.image_token_id)
+        mm_token_type_ids = (input_ids == image_token_id).int()
+        if int(mm_token_type_ids.sum().item()) != sum(counts):
+            raise RuntimeError(
+                f"VLM image token mismatch: {int(mm_token_type_ids.sum().item())} != {sum(counts)}"
+            )
+        dev = self.pipe._execution_device
+        te_dtype = self.pipe.text_encoder.dtype
+        out = self.pipe.text_encoder(
+            input_ids=input_ids.to(dev),
+            attention_mask=tok["attention_mask"].to(dev) if "attention_mask" in tok else None,
+            pixel_values=pixels["pixel_values"].to(device=dev, dtype=te_dtype),
+            image_grid_thw=grid.to(dev),
+            mm_token_type_ids=mm_token_type_ids.to(dev),
+            use_cache=False,
+            return_dict=True,
+        ).last_hidden_state[0]
+        embeds = out.unsqueeze(0)
+        mask = _torch.ones((1, out.shape[0]), dtype=_torch.bool, device=out.device)
+        return embeds, mask
+
+    def encode_ref_latent(self, pil_img: Image.Image) -> Any:
+        import numpy as np
+        import torch as _torch
+
+        img = self._resize_to_area(pil_img, self.control_image_max_pixels, mult=16, min_edge=32)
+        arr = np.asarray(img, dtype=np.float32) / 127.5 - 1.0
+        x = _torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+        dev = self.pipe._execution_device
+        x = x.to(device=dev, dtype=self.pipe.vae.dtype)
+        with _torch.no_grad():
+            z = self.pipe.vae.encode(x).latent_dist.mode()
+        b, c, h8, w8 = z.shape
+        z = z.reshape(b, c, h8 // 2, 2, w8 // 2, 2).permute(0, 1, 3, 5, 2, 4).reshape(b, c * 4, h8 // 2, w8 // 2)
+        bn = self.pipe.vae.bn
+        eps = self.pipe.vae.config.batch_norm_eps
+        mean = bn.running_mean.to(device=z.device, dtype=z.dtype).view(1, -1, 1, 1)
+        std = (bn.running_var.to(device=z.device, dtype=z.dtype) + eps).sqrt().view(1, -1, 1, 1)
+        z = (z - mean) / std
+        return z[0].float()
+
+    def install(self) -> None:
+        if self._installed:
+            return
+        import pipeline_moss_image as pm
+        import torch as _torch
+        import torch.nn.functional as F
+        from diffusers.models.modeling_outputs import Transformer2DModelOutput
+
+        tr = self.pipe.transformer
+        use_hf_old = hasattr(tr, "_old_forward")
+        self._orig_tr_forward = tr._old_forward if use_hf_old else tr.forward
+        self._orig_block_forwards = [layer.forward for layer in tr.layers]
+
+        def make_edit_block_forward(orig_block_fwd):
+            def edit_block_forward(
+                block_self,
+                x,
+                rope,
+                modulation,
+                isolate_split=None,
+                ref_span=None,
+                kv_capture=None,
+                kv_cache=None,
+            ):
+                if (
+                    not isinstance(modulation, tuple)
+                    and isolate_split is None
+                    and kv_capture is None
+                    and kv_cache is None
+                ):
+                    return orig_block_fwd(x, rope, modulation)
+
+                if isinstance(modulation, tuple):
+                    mod, ref_mod, split = modulation
+                    m = mod.unbind(1)
+                    r = ref_mod.unbind(1)
+
+                    def affine(h, sc, sh):
+                        return _torch.cat(
+                            (
+                                h[:, :split] * (1 + m[sc][:, None]) + m[sh][:, None],
+                                h[:, split:] * (1 + r[sc][:, None]) + r[sh][:, None],
+                            ),
+                            dim=1,
+                        )
+
+                    def gate(h, g):
+                        return _torch.cat(
+                            (h[:, :split] * m[g][:, None], h[:, split:] * r[g][:, None]),
+                            dim=1,
+                        )
+                else:
+                    m = modulation.unbind(1)
+
+                    def affine(h, sc, sh):
+                        return h * (1 + m[sc][:, None]) + m[sh][:, None]
+
+                    def gate(h, g):
+                        return h * m[g][:, None]
+
+                dtype = block_self.proj["q"].weight.dtype
+                y = affine(block_self.norm1(x), 1, 0).to(dtype)
+                q = block_self.q_norm(block_self.proj["q"](y).unflatten(-1, (block_self.heads, -1))).flatten(2)
+                k = block_self.k_norm(block_self.proj["k"](y).unflatten(-1, (block_self.heads, -1))).flatten(2)
+                v = block_self.proj["v"](y)
+
+                shape = (*q.shape[:2], block_self.heads, q.shape[-1] // block_self.heads)
+                q_rot = pm._rotate(q.reshape(shape), rope).transpose(1, 2)
+                k_rot = pm._rotate(k.reshape(shape), rope).transpose(1, 2)
+                v_h = v.reshape(shape).transpose(1, 2)
+
+                if kv_capture is not None and ref_span is not None:
+                    kv_capture.append(
+                        (
+                            k_rot[:, :, ref_span[0] : ref_span[1]].clone(memory_format=_torch.contiguous_format),
+                            v_h[:, :, ref_span[0] : ref_span[1]].clone(memory_format=_torch.contiguous_format),
+                        )
+                    )
+                if kv_cache is not None:
+                    k_rot = _torch.cat((k_rot, kv_cache[0].to(device=k_rot.device, dtype=k_rot.dtype)), dim=2)
+                    v_h = _torch.cat((v_h, kv_cache[1].to(device=v_h.device, dtype=v_h.dtype)), dim=2)
+
+                q_rot = q_rot.to(v_h.dtype)
+                k_rot = k_rot.to(v_h.dtype)
+                if isolate_split is not None:
+                    live = F.scaled_dot_product_attention(q_rot[:, :, :isolate_split], k_rot, v_h)
+                    ref = F.scaled_dot_product_attention(
+                        q_rot[:, :, isolate_split:],
+                        k_rot[:, :, isolate_split:],
+                        v_h[:, :, isolate_split:],
+                    )
+                    attn_out = _torch.cat((live, ref), dim=2)
+                else:
+                    attn_out = F.scaled_dot_product_attention(q_rot, k_rot, v_h)
+                attn_out = attn_out.transpose(1, 2).flatten(2)
+                x = x + gate(block_self.proj["o"](attn_out), 2)
+
+                y2 = affine(block_self.norm2(x), 4, 3).to(dtype)
+                hidden, ffn_gate = block_self.proj["ffn_up_gate"](y2).chunk(2, -1)
+                return x + gate(block_self.proj["ffn_down"](pm._situ(hidden, ffn_gate)), 5)
+
+            return edit_block_forward
+
+        for idx, layer in enumerate(tr.layers):
+            orig_fn = self._orig_block_forwards[idx]
+            layer.forward = make_edit_block_forward(orig_fn).__get__(layer, type(layer))
+
+        orig_tr_fwd = self._orig_tr_forward
+
+        def _rope_from_coords(coords: Any) -> Any:
+            bands = tr.rope.bands
+            if bands.dtype != _torch.float32 or bands.device != coords.device:
+                bands = tr.rope._default_bands(coords.device)
+                tr.rope.bands = bands
+            phase = coords.unsqueeze(-1) * bands
+            return _torch.cat((phase.sin(), phase.cos()), -2).flatten(-2).unsqueeze(0)
+
+        def _image_coords(r_idx: int, f_val: int, h_sz: int, w_sz: int, device: Any) -> Any:
+            hh, ww = _torch.meshgrid(
+                _torch.arange(h_sz, device=device, dtype=_torch.float32),
+                _torch.arange(w_sz, device=device, dtype=_torch.float32),
+                indexing="ij",
+            )
+            coords = _torch.zeros(h_sz * w_sz, 4, device=device, dtype=_torch.float32)
+            coords[:, 0] = float(r_idx)
+            coords[:, 1] = float(f_val)
+            coords[:, 2] = (hh - (h_sz - 1) / 2.0).flatten()
+            coords[:, 3] = (ww - (w_sz - 1) / 2.0).flatten()
+            return coords
+
+        def _time_mod(times: Any):
+            half = tr.config.freq_dim // 2
+            freq = 10000 ** (-_torch.arange(half, device=times.device, dtype=_torch.float64) / half)
+            phase = times.double()[:, None] * freq
+            embedding = _torch.cat((phase.cos(), phase.sin()), -1).float()
+            t_emb = tr.time_embedding(embedding.to(tr.time_embedding[0].weight.dtype)).float()
+            mod_out = tr.shared_block_modulation(t_emb.to(tr.shared_block_modulation.weight.dtype)).view(
+                times.shape[0], 6, -1
+            )
+            head_out = tr.video_head_modulation(t_emb.to(tr.video_head_modulation.weight.dtype)).view(
+                times.shape[0], 2, -1
+            )
+            return mod_out, head_out
+
+        def edit_tr_forward(
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_attention_mask=None,
+            return_dict=True,
+            skip_layers=None,
+            ref_latents=None,
+            isolate_refs=True,
+            ref_kv_cache=None,
+        ):
+            if ref_latents is None and not (ref_kv_cache and "kv" in ref_kv_cache):
+                return orig_tr_fwd(
+                    hidden_states,
+                    timestep,
+                    encoder_hidden_states,
+                    encoder_attention_mask=encoder_attention_mask,
+                    return_dict=return_dict,
+                    skip_layers=skip_layers,
+                )
+
+            skip_set = pm._validate_skip_layers(skip_layers, len(tr.layers))
+            batch, _, height, width = hidden_states.shape
+            if batch != 1:
+                raise ValueError("MOSSImageEditPatch supports batch=1 per CFG branch.")
+            mask = encoder_attention_mask
+            if mask is None:
+                mask = _torch.ones(encoder_hidden_states.shape[:2], dtype=_torch.bool, device=hidden_states.device)
+            times = _torch.as_tensor(timestep, device=hidden_states.device, dtype=_torch.float32).reshape(-1).expand(batch)
+            mod, head = _time_mod(times)
+
+            context = encoder_hidden_states[0:1, mask[0].bool()]
+            text_len = context.shape[1]
+            num_image = height * width
+            num_live = num_image + text_len
+
+            video = hidden_states[0:1].flatten(2).transpose(1, 2)
+            video = tr.video_embedder(video.to(tr.video_embedder.weight.dtype).contiguous())
+
+            img_coords = _image_coords(0, text_len, height, width, hidden_states.device)
+            txt_coords = _torch.zeros(text_len, 4, device=hidden_states.device, dtype=_torch.float32)
+            txt_coords[:, 1] = _torch.arange(text_len, device=hidden_states.device, dtype=_torch.float32)
+            live_coords = _torch.cat((img_coords, txt_coords), dim=0)
+
+            reuse_refs = ref_kv_cache is not None and "kv" in ref_kv_cache
+            num_ref = 0
+            modulation: Any = mod
+            isolate_split = None
+
+            if reuse_refs:
+                rope = _rope_from_coords(live_coords).to(video.dtype)
+                text = tr.text_embedder(context, rope[:, num_image:num_live])
+                x = _torch.cat((video, text), dim=1)
+            else:
+                sample_refs = ref_latents[0] if ref_latents else []
+                ref_toks = []
+                ref_coords = []
+                for r_i, ref_lat in enumerate(sample_refs):
+                    _, rh, rw = ref_lat.shape
+                    ref_toks.append(ref_lat.flatten(1).transpose(0, 1))
+                    ref_coords.append(_image_coords(r_i + 1, text_len, rh, rw, hidden_states.device))
+                if not ref_toks:
+                    return orig_tr_fwd(
+                        hidden_states,
+                        timestep,
+                        encoder_hidden_states,
+                        encoder_attention_mask=encoder_attention_mask,
+                        return_dict=return_dict,
+                        skip_layers=skip_layers,
+                    )
+                ref_cat = _torch.cat(ref_toks, dim=0).unsqueeze(0).to(
+                    device=hidden_states.device, dtype=tr.video_embedder.weight.dtype
+                )
+                ref_emb = tr.video_embedder(ref_cat)
+                num_ref = ref_emb.shape[1]
+                all_coords = _torch.cat((live_coords, _torch.cat(ref_coords, dim=0)), dim=0)
+                rope = _rope_from_coords(all_coords).to(video.dtype)
+                text = tr.text_embedder(context, rope[:, num_image:num_live])
+                x = _torch.cat((video, text, ref_emb), dim=1)
+                ref_mod, _ = _time_mod(_torch.zeros_like(times))
+                modulation = (mod, ref_mod, num_live)
+                if isolate_refs:
+                    isolate_split = num_live
+
+            capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
+            captured: dict[int, tuple[Any, Any]] = {}
+            for layer_idx, layer in enumerate(tr.layers):
+                if layer_idx in skip_set:
+                    continue
+                if capture:
+                    slot: list[tuple[Any, Any]] = []
+                    x = layer(
+                        x,
+                        rope,
+                        modulation,
+                        isolate_split=isolate_split,
+                        ref_span=(num_live, num_live + num_ref),
+                        kv_capture=slot,
+                    )
+                    captured[layer_idx] = slot[0]
+                elif reuse_refs:
+                    x = layer(x, rope, modulation, kv_cache=ref_kv_cache["kv"][layer_idx])
+                else:
+                    x = layer(x, rope, modulation, isolate_split=isolate_split)
+
+            if capture:
+                ref_kv_cache["kv"] = captured
+
+            x = tr.final_norm_video(x[:, :num_image].to(tr.final_norm_video.weight.dtype))
+            x = x * (1 + head[:, 1, None]) + head[:, 0, None]
+            x = tr.final_linear_video(x.to(tr.final_linear_video.weight.dtype))
+            sample = x.transpose(1, 2).reshape(1, -1, height, width)
+            return Transformer2DModelOutput(sample=sample) if return_dict else (sample,)
+
+        if use_hf_old:
+            tr._old_forward = edit_tr_forward
+        else:
+            tr.forward = edit_tr_forward
+        self._installed = True
+
+    def uninstall(self) -> None:
+        if not self._installed:
+            return
+        tr = self.pipe.transformer
+        if self._orig_tr_forward is not None:
+            if hasattr(tr, "_old_forward"):
+                tr._old_forward = self._orig_tr_forward
+            else:
+                tr.forward = self._orig_tr_forward
+        for idx, layer in enumerate(tr.layers):
+            if idx < len(self._orig_block_forwards):
+                layer.forward = self._orig_block_forwards[idx]
+        self._installed = False
+        self._orig_tr_forward = None
+        self._orig_block_forwards = []
+
+    def generate(
+        self,
+        prompt: str,
+        ref_images: list[Image.Image],
+        *,
+        height: int = 1024,
+        width: int = 1024,
+        num_inference_steps: int = 8,
+        guidance_scale: float = 1.0,
+        negative_prompt: str = "",
+        seed: int | None = None,
+        uncond_skip_layers: tuple[int, ...] = (),
+        cancel_token: Any = None,
+    ) -> tuple[Image.Image, dict[str, float]]:
+        import torch as _torch
+        from diffusers.utils.torch_utils import randn_tensor
+
+        self.install()
+        device = self.pipe._execution_device
+        effective_seed = seed if seed is not None else int(secrets.randbits(31))
+
+        with _torch.no_grad():
+            t_enc0 = time.monotonic()
+            pos, pos_mask = self.encode_prompt_with_refs(prompt, ref_images)
+            do_cfg = guidance_scale != 1.0
+            if do_cfg:
+                neg, neg_mask = self.encode_prompt_with_refs(negative_prompt, ref_images)
+            ref_lats = [self.encode_ref_latent(im) for im in ref_images]
+            encode_secs = time.monotonic() - t_enc0
+
+            t_den0 = time.monotonic()
+            gen = _torch.Generator(device="cpu").manual_seed(effective_seed)
+            shape = (1, self.pipe.transformer.config.latent_channels, height // 16, width // 16)
+            latents = randn_tensor(shape, generator=gen, device=device, dtype=_torch.float32)
+            self.pipe.scheduler.set_timesteps(num_inference_steps, device=device)
+            cond_cache: dict[str, Any] = {}
+            uncond_cache: dict[str, Any] = {}
+
+            for timestep in self.pipe.scheduler.timesteps:
+                if cancel_token and cancel_token.is_set():
+                    raise RuntimeError("Diffusion generation cancelled")
+                pred = self.pipe.transformer(
+                    latents,
+                    timestep,
+                    pos,
+                    pos_mask,
+                    ref_latents=[ref_lats],
+                    isolate_refs=True,
+                    ref_kv_cache=cond_cache,
+                ).sample.float()
+                if do_cfg:
+                    skip_kw = {"skip_layers": uncond_skip_layers} if uncond_skip_layers else {}
+                    uncond = self.pipe.transformer(
+                        latents,
+                        timestep,
+                        neg,
+                        neg_mask,
+                        ref_latents=[ref_lats],
+                        isolate_refs=True,
+                        ref_kv_cache=uncond_cache,
+                        **skip_kw,
+                    ).sample.float()
+                    pred = uncond + guidance_scale * (pred - uncond)
+                latents = self.pipe.scheduler.step(pred, timestep, latents, return_dict=False)[0]
+            denoise_secs = time.monotonic() - t_den0
+
+            t_dec0 = time.monotonic()
+            z = latents.to(dtype=self.pipe.vae.dtype)
+            bn = self.pipe.vae.bn
+            eps = self.pipe.vae.config.batch_norm_eps
+            z = z * (bn.running_var + eps).sqrt().to(device=z.device, dtype=z.dtype).view(1, -1, 1, 1) + bn.running_mean.to(
+                device=z.device, dtype=z.dtype
+            ).view(1, -1, 1, 1)
+            b, c, h, w = z.shape
+            z = z.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, 2 * h, 2 * w)
+            img_t = self.pipe.vae.decode(z, return_dict=False)[0].clamp(-1, 1)
+            pil_out = self.pipe.image_processor.postprocess(img_t, output_type="pil")[0]
+            if hasattr(self.pipe, "maybe_free_model_hooks"):
+                self.pipe.maybe_free_model_hooks()
+            decode_secs = time.monotonic() - t_dec0
+
+        return pil_out, {
+            "encode_secs": round(encode_secs, 3),
+            "denoise_secs": round(denoise_secs, 3),
+            "decode_secs": round(decode_secs, 3),
+        }
+
+
+class MOSSImageProvider(ImageGenerationProvider):
+    """Production provider for OpenMOSS-Team/MOSS-Image-SFT with LoRA stacking & armV5 edit support."""
 
     def __init__(
         self,
         pipe: Any = None,
         device: str = "cuda",
         is_mock: bool = False,
-        available: bool = True,
+        available: bool | None = True,
+        sft_dir: str | Path | None = None,
+        asset_paths: dict[str, Path | str] | None = None,
+        offload_mode: str | None = None,
+        identity_mode: str = "auto",
+        checkpoint: str | None = None,
         **kwargs: Any,
     ):
         self.pipe = pipe
@@ -1374,12 +2895,21 @@ class LustifySDXLProvider(ImageGenerationProvider):
         self.ip_adapter_loaded = False
         self.is_mock = bool(is_mock)
         self._available = available
-        self.model_id = LUSTIFY_MODEL_ID
-        self.vae_id = "baked_sdxl_vae"
+        self.model_id = MOSS_MODEL_ID
+        self.vae_id = "AutoencoderKLFlux2"
+        self.sft_dir = Path(sft_dir) if sft_dir else None
+        self.asset_paths: dict[str, Path] = {k: Path(v) for k, v in (asset_paths or {}).items()}
+        self.offload_mode = (offload_mode or os.environ.get("MOSS_OFFLOAD_MODE", "auto")).strip().lower()
+        self.default_identity_mode = identity_mode
+        self.default_checkpoint = checkpoint or os.environ.get("MOSS_CHECKPOINT") or None
+        self._active_loras: list[tuple[str, float]] = []
+        self._active_checkpoint: str | None = None
+        self._edit_patch: MOSSImageEditPatch | None = None
+        self._placement_mode = "unloaded"
         self.call_count = 0
 
     def provider_name(self) -> str:
-        return "lustify"
+        return "moss"
 
     def is_available(self) -> bool:
         if self._available is not None:
@@ -1387,14 +2917,152 @@ class LustifySDXLProvider(ImageGenerationProvider):
         if self.is_mock or self.pipe is not None:
             return True
         try:
-            import torch
+            import torch as _torch
+
             is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID"))
-            if not is_zerogpu and not torch.cuda.is_available():
+            if not is_zerogpu and not _torch.cuda.is_available():
                 return False
-            from diffusers import StableDiffusionXLPipeline  # noqa: F401
+            import diffusers  # noqa: F401
+            import safetensors  # noqa: F401
+            import transformers  # noqa: F401
             return True
         except Exception:
             return False
+
+    def load_pipeline(self) -> Any:
+        """Load MOSS-Image-SFT components explicitly from snapshot dir and place on GPU/CPU offload."""
+        import torch as _torch
+        from diffusers import AutoencoderKLFlux2
+        from huggingface_hub import snapshot_download
+        from transformers import AutoModel, AutoTokenizer
+
+        sft_dir = snapshot_download(
+            self.model_id,
+            ignore_patterns=["assets/*", "*.webp", "*.svg"],
+        )
+        sft_path = Path(sft_dir)
+        self.sft_dir = sft_path
+
+        if str(sft_path) not in sys.path:
+            sys.path.insert(0, str(sft_path))
+        from pipeline_moss_image import MOSSImagePipeline, MOSSImageScheduler, MOSSImageTransformer
+
+        transformer = MOSSImageTransformer.from_pretrained(
+            str(sft_path / "transformer"), torch_dtype=_torch.bfloat16, local_files_only=True
+        ).eval()
+        tokenizer = AutoTokenizer.from_pretrained(str(sft_path / "tokenizer"), local_files_only=True)
+        text_encoder = AutoModel.from_pretrained(
+            str(sft_path / "text_encoder"), dtype=_torch.bfloat16, local_files_only=True
+        ).eval()
+        vae = AutoencoderKLFlux2.from_pretrained(
+            str(sft_path / "vae"), torch_dtype=_torch.float32, local_files_only=True
+        ).eval()
+        scheduler = MOSSImageScheduler.from_pretrained(str(sft_path / "scheduler"), local_files_only=True)
+        pipe = MOSSImagePipeline(transformer, scheduler, text_encoder, tokenizer, vae)
+
+        extra_ckpts = [self.default_checkpoint] if self.default_checkpoint else None
+        self.asset_paths = resolve_moss_assets(include_checkpoints=extra_ckpts)
+
+        mode = self.offload_mode
+        if mode == "cpu_offload":
+            pipe.enable_model_cpu_offload()
+            self._placement_mode = "cpu_offload"
+        elif mode == "resident":
+            try:
+                pipe.to(self.device)
+                self._placement_mode = "resident"
+            except Exception as exc:
+                if "out of memory" in str(exc).lower():
+                    LOGGER.warning("Resident MOSS placement OOM; falling back to enable_model_cpu_offload().")
+                    if _torch.cuda.is_available():
+                        _torch.cuda.empty_cache()
+                    pipe.enable_model_cpu_offload()
+                    self._placement_mode = "cpu_offload"
+                else:
+                    raise
+        else:
+            vram_gb = 0.0
+            if _torch.cuda.is_available():
+                try:
+                    vram_gb = _torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                except Exception:
+                    vram_gb = 0.0
+            if vram_gb >= 40.0 or (str(self.device).startswith("cuda") and vram_gb == 0.0 and bool(os.environ.get("SPACES_ZERO_GPU"))):
+                try:
+                    pipe.to(self.device)
+                    self._placement_mode = "resident"
+                except Exception as exc:
+                    if "out of memory" in str(exc).lower():
+                        LOGGER.warning("MOSS resident load OOM on %.1f GB GPU; falling back to CPU offload.", vram_gb)
+                        if _torch.cuda.is_available():
+                            _torch.cuda.empty_cache()
+                        pipe.enable_model_cpu_offload()
+                        self._placement_mode = "cpu_offload"
+                    else:
+                        raise
+            else:
+                pipe.enable_model_cpu_offload()
+                self._placement_mode = "cpu_offload"
+
+        self.pipe = pipe
+        return pipe
+
+    def _has_real_transformer_layers(self) -> bool:
+        if self.pipe is None or torch is None:
+            return False
+        tr = getattr(self.pipe, "transformer", None)
+        layers = getattr(tr, "layers", None)
+        return isinstance(layers, (list, tuple, torch.nn.ModuleList)) and len(layers) > 0
+
+    def _sync_weights_and_loras(
+        self,
+        desired_ckpt: str | None,
+        desired_loras: list[tuple[str, float]],
+    ) -> list[tuple[str, float]]:
+        """Sync swapped transformer checkpoint and attached LoRA stack using minimal diffs."""
+        if not self._has_real_transformer_layers():
+            return desired_loras
+
+        tr = self.pipe.transformer
+        if desired_ckpt != self._active_checkpoint:
+            if desired_ckpt is None:
+                if self.sft_dir and (self.sft_dir / "transformer").is_dir():
+                    restore_base_transformer(self.pipe, self.sft_dir)
+                else:
+                    MOSSLoRALoader.detach_all(tr)
+                self._active_checkpoint = None
+                self._active_loras = []
+            else:
+                ckpt_path = self.asset_paths.get(desired_ckpt)
+                if ckpt_path and ckpt_path.is_file():
+                    swap_transformer_checkpoint(self.pipe, ckpt_path)
+                    self._active_checkpoint = desired_ckpt
+                    self._active_loras = []
+                else:
+                    LOGGER.warning("Requested checkpoint '%s' not resolved; keeping base transformer.", desired_ckpt)
+
+        applicable_loras = [
+            (k, s)
+            for k, s in desired_loras
+            if k in self.asset_paths and Path(self.asset_paths[k]).is_file()
+        ]
+
+        if applicable_loras != self._active_loras:
+            desired_map = dict(applicable_loras)
+            current_map = dict(self._active_loras)
+            for k in list(current_map.keys()):
+                if k not in desired_map or abs(current_map[k] - desired_map[k]) > 1e-6:
+                    MOSSLoRALoader.detach(tr, k)
+            still_attached = {
+                k: s for k, s in self._active_loras
+                if k in desired_map and abs(s - desired_map[k]) <= 1e-6
+            }
+            for k, s in applicable_loras:
+                if k not in still_attached:
+                    MOSSLoRALoader.attach(tr, k, self.asset_paths[k], scale=s)
+            self._active_loras = list(applicable_loras)
+
+        return applicable_loras
 
     def generate(
         self,
@@ -1409,23 +3077,62 @@ class LustifySDXLProvider(ImageGenerationProvider):
         guidance_scale: float | None = None,
         **kwargs: Any,
     ) -> tuple[Image.Image, dict[str, Any]]:
-        import torch
-
-        width = width or 832
-        height = height or 1216
-        num_inference_steps = num_inference_steps or 28
-        guidance_scale = guidance_scale if guidance_scale is not None else 5.0
-
         self.call_count += 1
-        prompt = build_lustify_prompt(scene, is_selfie=is_selfie)
-        neg_prompt = (
-            negative_prompt
-            if negative_prompt and negative_prompt != DEFAULT_NEGATIVE_PROMPT
-            else build_lustify_negative_prompt(is_selfie=is_selfie, scene=scene)
+        raw_scene = kwargs.get("raw_scene") if kwargs.get("raw_scene") is not None else scene
+        structured_scene = kwargs.get("structured_scene")
+        identity_mode = str(kwargs.get("identity_mode") or self.default_identity_mode or "auto")
+        checkpoint = kwargs.get("checkpoint") if kwargs.get("checkpoint") is not None else self.default_checkpoint
+        lora_preset = kwargs.get("lora_preset")
+        explicit_loras = kwargs.get("loras")
+        reference_image = kwargs.get("reference_image")
+
+        ref_path = Path(reference_image) if reference_image else get_reference_image_path()
+        has_ref = ref_path is not None and ref_path.is_file()
+
+        if self.asset_paths:
+            available_assets: set[str] | None = {
+                k for k, p in self.asset_paths.items() if Path(p).is_file()
+            }
+        elif self.pipe is not None and self._has_real_transformer_layers():
+            available_assets = set()
+        else:
+            available_assets = None
+
+        plan = select_moss_loras(
+            raw_scene=raw_scene,
+            structured_scene=structured_scene,
+            is_selfie=is_selfie,
+            available_assets=available_assets,
+            identity_mode=identity_mode,
+            checkpoint=checkpoint,
+            lora_preset=lora_preset,
+            loras=explicit_loras,
+            has_reference_image=has_ref,
         )
 
-        identity_mode = "prompt_anchor_fallback"
-        drift_disclosure = "Pure LUSTIFY V9 SDXL prompt conditioning active (IP-Adapter disabled for unconstrained poses)."
+        final_w = width or plan["width"]
+        final_h = height or plan["height"]
+        final_steps = num_inference_steps or plan["steps"]
+        final_cfg = guidance_scale if guidance_scale is not None else plan["guidance_scale"]
+        final_skip = tuple(plan["uncond_skip_layers"])
+        effective_id_mode = plan["identity_mode"]
+
+        def _resolve_neg_prompt(cfg_val: float) -> str:
+            if (
+                cfg_val <= 1.0
+                or not negative_prompt
+                or negative_prompt == DEFAULT_NEGATIVE_PROMPT
+                or negative_prompt.startswith(SHRUTI_NEGATIVE_PROMPT)
+            ):
+                return build_moss_negative_prompt(guidance_scale=cfg_val, is_selfie=is_selfie, scene=scene)
+            return negative_prompt
+
+        drift_disclosure = (
+            "Selfie/Identity-Locked mode (armV5) active using reference face crop; "
+            "head pose and tight selfie framing follow the reference image."
+            if effective_id_mode == "armV5"
+            else "Free-Pose/Scene mode active using Shruti identity prompt and LoRA styling."
+        )
 
         cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
         if cancel_token and cancel_token.is_set():
@@ -1434,72 +3141,193 @@ class LustifySDXLProvider(ImageGenerationProvider):
         has_cuda = torch.cuda.is_available() if torch is not None else False
         if self.pipe is None:
             if not self.is_mock and not bool(os.environ.get("TESTING") or os.environ.get("CI") or not has_cuda):
-                raise RuntimeError("LustifySDXLProvider pipe is not loaded on CUDA or missing.")
+                raise RuntimeError("MOSSImageProvider pipe is not loaded on CUDA or missing.")
+            prompt = build_moss_prompt(
+                scene,
+                is_selfie=is_selfie,
+                identity_mode=effective_id_mode,
+                active_loras=plan["loras"],
+                outfit=plan["outfit"],
+            )
+            neg_prompt = _resolve_neg_prompt(final_cfg)
             mock = MockImageProvider(device=self.device, allow_synthetic_mock=True)
             img, meta = mock.generate(
                 scene=scene,
                 is_selfie=is_selfie,
                 negative_prompt=neg_prompt,
                 seed=seed,
-                width=width,
-                height=height,
-                num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale,
+                width=final_w,
+                height=final_h,
+                num_inference_steps=final_steps,
+                guidance_scale=final_cfg,
                 cancel_token=cancel_token,
             )
-            meta.update({
-                "status": "COMPLETED",
-                "model": self.model_id,
-                "provider": "lustify",
-                "identity_mode": identity_mode,
-                "drift_disclosure": drift_disclosure,
-                "prompt": prompt,
-                "scene": scene,
-                "is_selfie": is_selfie,
-                "width": width,
-                "height": height,
-                "image_id": secrets.token_hex(16),
-            })
+            meta.update(
+                {
+                    "status": "COMPLETED",
+                    "model": self.model_id,
+                    "provider": "moss",
+                    "identity_mode": effective_id_mode,
+                    "drift_disclosure": drift_disclosure,
+                    "active_loras": [{"key": k, "scale": s} for k, s in plan["loras"]],
+                    "checkpoint": plan["checkpoint"],
+                    "triggers": plan["triggers"],
+                    "num_inference_steps": final_steps,
+                    "guidance_scale": final_cfg,
+                    "uncond_skip_layers": list(final_skip),
+                    "prompt": prompt,
+                    "negative_prompt": neg_prompt,
+                    "scene": scene,
+                    "is_selfie": is_selfie,
+                    "width": final_w,
+                    "height": final_h,
+                    "image_id": secrets.token_hex(16),
+                }
+            )
             return img, meta
 
-        generator = None
-        if seed is not None:
-            generator = torch.Generator(device=self.device).manual_seed(seed)
+        import torch as _torch
 
-        call_kwargs: dict[str, Any] = {
-            "prompt": prompt,
-            "negative_prompt": neg_prompt,
-            "width": width,
-            "height": height,
-            "num_inference_steps": num_inference_steps,
-            "guidance_scale": guidance_scale,
-            "generator": generator,
-        }
+        attached_loras = self._sync_weights_and_loras(plan["checkpoint"], plan["loras"])
+        has_real_layers = self._has_real_transformer_layers()
+        if has_real_layers:
+            planned_ckpt = plan["checkpoint"]
+            actual_ckpt = self._active_checkpoint
+            attached_keys = {k for k, _ in attached_loras}
+            missing_loras = [k for k, _ in plan["loras"] if k not in attached_keys]
+            if missing_loras:
+                LOGGER.warning(
+                    "Requested MOSS LoRA(s) %s unavailable or failed to attach; continuing without them.",
+                    missing_loras,
+                )
+            planned_turbo = next(
+                (k for k, _ in plan["loras"] if MOSS_ASSET_REGISTRY[k].get("group") == "turbo"),
+                None,
+            )
+            actual_turbo = next(
+                (k for k, _ in attached_loras if MOSS_ASSET_REGISTRY[k].get("group") == "turbo"),
+                None,
+            )
+            if (planned_ckpt is not None and actual_ckpt != planned_ckpt) or (planned_turbo != actual_turbo):
+                if actual_ckpt is not None:
+                    ckpt_meta = MOSS_ASSET_REGISTRY[actual_ckpt]
+                    recomputed_steps = int(ckpt_meta["steps"])
+                    recomputed_cfg = float(ckpt_meta["cfg"])
+                    recomputed_skip = tuple(ckpt_meta["uncond_skip_layers"])
+                elif actual_turbo is not None:
+                    turbo_meta = MOSS_ASSET_REGISTRY[actual_turbo]
+                    recomputed_steps = int(turbo_meta["steps"])
+                    recomputed_cfg = float(turbo_meta["cfg"])
+                    recomputed_skip = tuple(turbo_meta["uncond_skip_layers"])
+                else:
+                    recomputed_steps = 30
+                    recomputed_cfg = 3.0
+                    recomputed_skip = (22,)
+                LOGGER.warning(
+                    "MOSS weights fallback (checkpoint %s -> %s, turbo %s -> %s); "
+                    "recomputing steps=%d, guidance_scale=%.1f, uncond_skip_layers=%s.",
+                    planned_ckpt,
+                    actual_ckpt,
+                    planned_turbo,
+                    actual_turbo,
+                    recomputed_steps,
+                    recomputed_cfg,
+                    recomputed_skip,
+                )
+                if num_inference_steps is None:
+                    final_steps = recomputed_steps
+                if guidance_scale is None:
+                    final_cfg = recomputed_cfg
+                final_skip = recomputed_skip
 
-        if cancel_token is not None:
-            def _sdxl_step_callback(pipe_obj: Any, step_index: int, timestep: Any, callback_kwargs: dict[str, Any]):
-                if cancel_token.is_set():
-                    raise RuntimeError("Diffusion generation cancelled")
-                return callback_kwargs
-            call_kwargs["callback_on_step_end"] = _sdxl_step_callback
+            if effective_id_mode == "armV5" and "armV5" not in attached_keys:
+                LOGGER.warning("armV5 LoRA unavailable; falling back to Free-Pose/Scene prompt_only mode.")
+                effective_id_mode = "prompt_only"
+                drift_disclosure = "Free-Pose/Scene mode active using Shruti identity prompt and LoRA styling."
+                if width is None:
+                    final_w = 832
+                if height is None:
+                    final_h = 1216
 
-        with torch.inference_mode():
-            output = self.pipe(**call_kwargs)
-            image = output.images[0]
+        effective_loras = attached_loras if has_real_layers else plan["loras"]
+        prompt = build_moss_prompt(
+            scene,
+            is_selfie=is_selfie,
+            identity_mode=effective_id_mode,
+            active_loras=effective_loras,
+            outfit=plan["outfit"],
+        )
+        neg_prompt = _resolve_neg_prompt(final_cfg)
 
+        if effective_id_mode == "armV5" and has_ref and has_real_layers and "armV5" in dict(attached_loras):
+            if self._edit_patch is None:
+                self._edit_patch = MOSSImageEditPatch(self.pipe)
+            ref_img = Image.open(ref_path).convert("RGB")
+            image, timing = self._edit_patch.generate(
+                prompt=prompt,
+                ref_images=[ref_img],
+                height=final_h,
+                width=final_w,
+                num_inference_steps=final_steps,
+                guidance_scale=final_cfg,
+                negative_prompt=neg_prompt,
+                seed=seed,
+                uncond_skip_layers=final_skip,
+                cancel_token=cancel_token,
+            )
+        else:
+            if self._edit_patch is not None and self._edit_patch._installed:
+                self._edit_patch.uninstall()
+            generator = _torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
+            call_kwargs: dict[str, Any] = {
+                "prompt": prompt,
+                "negative_prompt": neg_prompt,
+                "width": final_w,
+                "height": final_h,
+                "num_inference_steps": final_steps,
+                "guidance_scale": final_cfg,
+                "generator": generator,
+                "uncond_skip_layers": final_skip,
+            }
+            if cancel_token is not None and cancel_token.is_set():
+                raise RuntimeError("Diffusion generation cancelled")
+            with _torch.inference_mode():
+                output = self.pipe(**call_kwargs)
+                image = output.images[0]
+            timing = {}
+
+        effective_triggers = (
+            list(
+                dict.fromkeys(
+                    str(MOSS_ASSET_REGISTRY[k].get("trigger", "")).strip()
+                    for k, _ in effective_loras
+                    if str(MOSS_ASSET_REGISTRY[k].get("trigger", "")).strip()
+                )
+            )
+            if has_real_layers
+            else plan["triggers"]
+        )
         metadata = {
             "status": "COMPLETED",
             "model": self.model_id,
-            "provider": "lustify",
-            "identity_mode": identity_mode,
+            "provider": "moss",
+            "identity_mode": effective_id_mode,
             "drift_disclosure": drift_disclosure,
-            "width": width,
-            "height": height,
+            "active_loras": [{"key": k, "scale": s} for k, s in effective_loras],
+            "checkpoint": self._active_checkpoint if has_real_layers else plan["checkpoint"],
+            "triggers": effective_triggers,
+            "placement_mode": self._placement_mode,
+            "num_inference_steps": final_steps,
+            "guidance_scale": final_cfg,
+            "uncond_skip_layers": list(final_skip),
+            "width": final_w,
+            "height": final_h,
             "prompt": prompt,
             "negative_prompt": neg_prompt,
             "scene": scene,
             "is_selfie": is_selfie,
             "image_id": secrets.token_hex(16),
+            **timing,
         }
         return image, metadata
 
@@ -1795,9 +3623,11 @@ class QwenImage21Provider(ImageGenerationProvider):
 
 
 PROVIDERS: dict[str, type[ImageGenerationProvider]] = {
-    "lustify": LustifySDXLProvider,
-    "lustify_v9": LustifySDXLProvider,
-    "sdxl": LustifySDXLProvider,
+    "moss": MOSSImageProvider,
+    "moss_image_sft": MOSSImageProvider,
+    "moss-image-sft": MOSSImageProvider,
+    "moss_image": MOSSImageProvider,
+    "moss_sft": MOSSImageProvider,
     "qwen": QwenImage21Provider,
     "qwen_image_2.1": QwenImage21Provider,
     "sd15": RealisticVisionV51Provider,
@@ -1814,7 +3644,7 @@ def get_image_provider(
 ) -> ImageGenerationProvider:
     """Resolve and return an ImageGenerationProvider according to selection & fallback hierarchy."""
     if provider_name is None:
-        req_provider = os.environ.get("IMAGE_PROVIDER", "lustify").strip().lower()
+        req_provider = os.environ.get("IMAGE_PROVIDER", "moss").strip().lower()
     else:
         req_provider = provider_name.strip().lower()
 
@@ -1822,8 +3652,8 @@ def get_image_provider(
     if force_mock or req_provider in ("mock", "mock_image", "mock_runtime", ""):
         return MockImageProvider(device="cpu", **kwargs)
 
-    if req_provider in ("lustify", "lustify_v9", "sdxl"):
-        return LustifySDXLProvider(device=device, **kwargs)
+    if req_provider in ("moss", "moss_image_sft", "moss-image-sft", "moss_image", "moss_sft"):
+        return MOSSImageProvider(device=device, **kwargs)
 
     if req_provider in ("qwen", "qwen_image_2.1", "qwen21"):
         return QwenImage21Provider(device=device, **kwargs)
@@ -2214,28 +4044,28 @@ class ImageRuntime:
             }
 
         self.call_count += 1
-        is_sdxl = isinstance(getattr(self, "active_provider", None), LustifySDXLProvider)
-        width = width if width is not None else (832 if is_sdxl else 512)
-        height = height if height is not None else (1216 if is_sdxl else 768)
-        num_inference_steps = num_inference_steps if num_inference_steps is not None else (28 if is_sdxl else 26)
-        guidance_scale = guidance_scale if guidance_scale is not None else (5.0 if is_sdxl else 6.5)
+        is_moss = isinstance(getattr(self, "active_provider", None), MOSSImageProvider)
+        if not is_moss:
+            width = width if width is not None else 512
+            height = height if height is not None else 768
+            num_inference_steps = num_inference_steps if num_inference_steps is not None else 26
+            guidance_scale = guidance_scale if guidance_scale is not None else 6.5
 
         clean_scene, detected_selfie = enrich_scene_prompt(scene, is_selfie=is_selfie)
         is_selfie_final = is_selfie if is_selfie is not None else detected_selfie
         prompt = (
-            build_lustify_prompt(clean_scene, is_selfie=is_selfie_final)
-            if is_sdxl
-            else (
-                build_shruti_selfie_prompt(clean_scene)
-                if is_selfie_final
-                else build_shruti_prompt(clean_scene)
+            build_shruti_selfie_prompt(clean_scene)
+            if is_selfie_final
+            else build_shruti_prompt(clean_scene)
+        )
+        if is_moss and negative_prompt == DEFAULT_NEGATIVE_PROMPT:
+            negative_prompt_final = ""
+        else:
+            negative_prompt_final = (
+                negative_prompt
+                if negative_prompt != DEFAULT_NEGATIVE_PROMPT
+                else build_shruti_negative_prompt(is_selfie=is_selfie_final, scene=clean_scene)
             )
-        )
-        negative_prompt_final = (
-            negative_prompt
-            if negative_prompt != DEFAULT_NEGATIVE_PROMPT
-            else build_shruti_negative_prompt(is_selfie=is_selfie_final, scene=clean_scene)
-        )
         clean_name = user_name.strip() or "you"
         caption = f"A little selfie for {clean_name} 💕" if not scene.strip() else f"Here's a photo for {clean_name}! 📸✨"
 
@@ -2256,17 +4086,24 @@ class ImageRuntime:
         try:
             provider_meta: dict[str, Any] = {}
             if hasattr(self, "active_provider") and self.active_provider is not None:
-                image, provider_meta = self.active_provider.generate(
-                    scene=clean_scene,
-                    is_selfie=is_selfie_final,
-                    negative_prompt=negative_prompt_final,
-                    seed=seed,
-                    width=width,
-                    height=height,
-                    num_inference_steps=num_inference_steps,
-                    guidance_scale=guidance_scale,
-                    cancel_token=cancel_token,
-                )
+                provider_kwargs: dict[str, Any] = {
+                    "scene": clean_scene,
+                    "is_selfie": is_selfie_final,
+                    "negative_prompt": negative_prompt_final,
+                    "seed": seed,
+                    "width": width,
+                    "height": height,
+                    "num_inference_steps": num_inference_steps,
+                    "guidance_scale": guidance_scale,
+                    "cancel_token": cancel_token,
+                }
+                if is_moss:
+                    provider_kwargs["raw_scene"] = scene
+                    provider_kwargs["structured_scene"] = parse_structured_scene(scene, is_selfie=is_selfie)
+                    for extra_k in ("identity_mode", "checkpoint", "lora_preset", "loras", "reference_image"):
+                        if extra_k in kwargs:
+                            provider_kwargs[extra_k] = kwargs[extra_k]
+                image, provider_meta = self.active_provider.generate(**provider_kwargs)
                 image.save(output_path, "WEBP", quality=85)
                 if not verify_image_output(output_path, min_size=MIN_VALID_IMAGE_SIZE):
                     raise RuntimeError(f"Output verification failed: {output_path} is invalid, corrupted, or <= 1024 bytes")
@@ -2274,6 +4111,8 @@ class ImageRuntime:
                 active_model = provider_meta.get("model", getattr(self.active_provider, "model_id", IMAGE_MODEL_ID))
                 active_id_mode = provider_meta.get("identity_mode", identity_mode)
                 active_drift = provider_meta.get("drift_disclosure", drift_disclosure)
+                final_width = provider_meta.get("width", width or 512)
+                final_height = provider_meta.get("height", height or 768)
             elif self.is_mock or self.pipe is None:
                 self._generate_mock_image(output_path, scene or "Shruti Selfie")
                 if not verify_image_output(output_path, min_size=MIN_VALID_IMAGE_SIZE):
@@ -2282,6 +4121,8 @@ class ImageRuntime:
                 active_model = IMAGE_MODEL_ID
                 active_id_mode = identity_mode
                 active_drift = drift_disclosure
+                final_width = width or 512
+                final_height = height or 768
             else:
                 self._generate_pipeline_image(
                     prompt=prompt,
@@ -2299,6 +4140,8 @@ class ImageRuntime:
                 active_model = IMAGE_MODEL_ID
                 active_id_mode = identity_mode
                 active_drift = drift_disclosure
+                final_width = width or 512
+                final_height = height or 768
 
             result = {
                 "status": ImageJobState.COMPLETED.value,
@@ -2314,8 +4157,8 @@ class ImageRuntime:
                 "model": active_model,
                 "identity_mode": active_id_mode,
                 "drift_disclosure": active_drift,
-                "width": width,
-                "height": height,
+                "width": final_width,
+                "height": final_height,
             }
             if "prompt" in provider_meta and provider_meta["prompt"]:
                 result["prompt"] = provider_meta["prompt"]
@@ -2417,7 +4260,7 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
     import torch
 
     force_mock = os.environ.get("IMAGE_MOCK", "").strip().lower() in ("1", "true", "yes")
-    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "lustify")).strip().lower()
+    req_provider = (provider_name or os.environ.get("IMAGE_PROVIDER", "moss")).strip().lower()
 
     if force_mock or req_provider in ("mock", "mock_runtime"):
         LOGGER.info("CUDA unavailable or IMAGE_MOCK set; initializing offline mock ImageRuntime.")
@@ -2430,35 +4273,20 @@ def load_image_runtime(device: str = "cuda", provider_name: str | None = None) -
         provider = MockImageProvider(device="cpu", allow_synthetic_mock=True)
         return ImageRuntime(pipe=None, device="cpu", is_mock=True, provider=provider)
 
-    # 1. Primary uncensored SDXL engine: LUSTIFY V9 without IP-Adapter
-    if req_provider in ("lustify", "lustify_v9", "sdxl"):
+    # 1. Primary uncensored engine: OpenMOSS-Team/MOSS-Image-SFT
+    if req_provider in ("moss", "moss_image_sft", "moss-image-sft", "moss_image", "moss_sft"):
         try:
-            from diffusers import DPMSolverMultistepScheduler, StableDiffusionXLPipeline
-
-            LOGGER.info("Loading LUSTIFY V9 (SDXL) from %s...", LUSTIFY_MODEL_ID)
-            pipe = StableDiffusionXLPipeline.from_pretrained(
-                LUSTIFY_MODEL_ID,
-                torch_dtype=torch.float16,
-                use_safetensors=True,
-            )
-            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-                pipe.scheduler.config,
-                use_karras_sigmas=True,
-                algorithm_type="sde-dpmsolver++",
-            )
-            if hasattr(pipe, "enable_vae_slicing"):
-                pipe.enable_vae_slicing()
-            pipe.to(device)
-
-            lustify_provider = LustifySDXLProvider(pipe=pipe, device=device, is_mock=False)
-            runtime = ImageRuntime(pipe=pipe, device=device, is_mock=False, provider=lustify_provider)
+            moss_provider = MOSSImageProvider(device=device)
+            LOGGER.info("Loading MOSS-Image-SFT from %s on %s...", MOSS_MODEL_ID, device)
+            pipe = moss_provider.load_pipeline()
+            runtime = ImageRuntime(pipe=pipe, device=device, is_mock=False, provider=moss_provider)
             runtime.ip_adapter_loaded = False
-            LOGGER.info("LustifySDXLProvider successfully loaded on %s.", device)
+            LOGGER.info("MOSSImageProvider successfully loaded on %s.", device)
             return runtime
         except Exception as exc:
             LOGGER.warning(
-                "Failed to initialize LustifySDXLProvider (%s): %s. Falling back to Realistic Vision V5.1.",
-                LUSTIFY_MODEL_ID,
+                "Failed to initialize MOSSImageProvider (%s): %s. Falling back to Realistic Vision V5.1.",
+                MOSS_MODEL_ID,
                 exc,
             )
 

@@ -80,6 +80,22 @@ class PublicDeploymentTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 200"):
             self.run_smoke(valid, status=201)
 
+    def test_upload_manifest_excludes_eval_outputs_scripts_and_secrets(self):
+        manifest = deploy.upload_manifest()
+        self.assertIn("server.py", manifest)
+        self.assertIn("image_backend.py", manifest)
+        self.assertIn("image_service.py", manifest)
+        self.assertIn("requirements.txt", manifest)
+        self.assertIn("README.md", manifest)
+        legacy_name = "lust" + "ify"
+        for p in manifest:
+            self.assertFalse(p.startswith("scripts/"), f"Unexpected script in manifest: {p}")
+            self.assertFalse(p.startswith("outputs/"), f"Unexpected output in manifest: {p}")
+            self.assertNotIn("evaluation_", p, f"Unexpected evaluation artifact in manifest: {p}")
+            self.assertNotIn(legacy_name, p.lower(), f"Unexpected legacy file in manifest: {p}")
+            self.assertNotIn(".env", p.lower(), f"Unexpected env file in manifest: {p}")
+            self.assertNotIn("generated", p.split("/"), f"Unexpected generated artifact in manifest: {p}")
+
 
 if __name__ == "__main__":
     unittest.main()

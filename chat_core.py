@@ -104,7 +104,8 @@ class ONNXIntentClassifier:
     _VISUAL_CUE_RE = re.compile(
         r"\b(?:photo\w*|selfie\w*|pics?|picx|photu|pictures?|snaps?|portraits?|images?|face|chehra|"
         r"look\w*|see|c|show\w*|watch\w*|view\w*|wear\w*|dress\w*|outfit\w*|cloth\w*|saree\w*|sari\w*|"
-        r"lehenga\w*|kurti\w*|bikini\w*|swim\w*|lingerie|bra|panties|nude|nudes|naked|topless|undress\w*|"
+        r"lehenga\w*|choli\w*|saya\w*|gajra\w*|ghagra\w*|dupatta\w*|koli\w*|"
+        r"kurti\w*|bikini\w*|swim\w*|lingerie|bra|panties|nude|nudes|naked|topless|undress\w*|"
         r"strip\w*|boobs|breasts|tits|cleavage|ass|butt|pussy|nipples|nsfw|gown\w*|hoodie|"
         r"pajama\w*|suit|blazer|jhumka\w*|jeans|skirt|shorts|camera|pose|posing|click|"
         r"tasveer\w*|tasvir\w*|bhej\w*|dikha\w*|dekh\w*)\b",
@@ -128,8 +129,8 @@ class ONNXIntentClassifier:
             return True
         try:
             import onnxruntime as ort
-            from tokenizers import Tokenizer
             from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
 
             # model.onnx requires external tensor data in model.onnx.data
             hf_hub_download(self.model_repo, "model.onnx.data")

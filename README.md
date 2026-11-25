@@ -6,11 +6,11 @@ colorTo: purple
 sdk: gradio
 sdk_version: 6.31.0
 app_file: server.py
-python_version: 3.10.13
+python_version: "3.12"
 fullWidth: true
 models:
   - Umranz/Shruti-Soft-2.6b
-  - kkkkk26/lustify_v9
+  - OpenMOSS-Team/MOSS-Image-SFT
 ---
 
 # Shruti Soft Chat
@@ -30,11 +30,13 @@ provenance answers can be inconsistent; this is not a production readiness claim
 
 ## How it works
 
-`server.py` imports `spaces` before PyTorch or Transformers, loads the model onto
+`server.py` imports `spaces` before PyTorch or Transformers, loads the models onto
 CUDA during startup, and serves `static/` through `gradio.Server`, which also
 provides FastAPI routes. GPU inference runs inside
-`@spaces.GPU(size="large", duration=60)`. One generation runs at a time; the native
-generation worker is stopped and joined before its model lock is released.
+`@spaces.GPU(size="large", duration=60)` for text chat and
+`@spaces.GPU(size="large", duration=120)` for image generation. One generation runs
+at a time behind `SharedGPUScheduler`; the native generation worker is stopped and
+joined before its model lock is released.
 
 The frontend connects to the same origin using `@gradio/client` 2.7.2. Its named
 Gradio API is `/chat`, with named arguments `message`, `user_name`, and `history`.
@@ -92,13 +94,23 @@ Shruti can share in-character selfies and photos of her day during conversation.
 Generation is triggered naturally when requested (e.g. "send me a selfie", "show me what you're doing")
 or via the **📸** camera button in the input bar.
 
-- **Modular Backend & Identity Consistency**: Photo prompts blend Shruti's canonical visual
-  profile (matching her avatar) with the active conversation context. The engine supports
-  Realistic Vision V5.1 (SD 1.5), FLUX.2 [klein] 4B, Z-Image-Turbo, or custom external endpoints,
-  configured via `IMAGE_PROVIDER`, `IMAGE_API_KEY`, `IMAGE_API_URL`, and `IMAGE_MODEL_ID`.
-  A high-availability cloud fallback ensures photos generate smoothly even when external keys are omitted.
-- **Hardware Isolation**: Image generation runs asynchronously outside of ZeroGPU allocation,
-  ensuring Shruti's text conversation remains fast, uninterrupted, and free of VRAM contention.
+- **MOSS-Image-SFT Backend & Identity Modes (`IMAGE_PROVIDER=moss`)**: Photo generation uses
+  [`OpenMOSS-Team/MOSS-Image-SFT`](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) via
+  `MOSSImageProvider`, supporting two identity conditioning modes:
+  - **Selfie / Identity-Locked mode (`armV5`)**: Uses `akhaliq/MOSS-Image-Edit-HQ` (`armV5.safetensors`)
+    with `static/shruti_identity_facecrop.png` via `MOSSImageEditPatch` (`Picture 1:` VLM + `ref_latents`).
+    Preserves Shruti's exact reference face without clothing bleed, with the known `armV5` tradeoff that
+    the tight selfie head crop/pose is locked to the reference image (never stacked with the Beauty LoRA).
+  - **Free-Pose / Scene mode**: Uses `SHRUTI_IDENTITY_PROMPT` + `MOSSLoRALoader` (`MultiLoRALinear` FP32
+    accumulation) with 4/8-step DMD Turbo LoRAs (`8`-step default, `CFG=1.0`), `Moss-RealismEnhancer-V1`,
+    `axiomofmind/Moss-image-beauty-lora` (`moss_beauty_style`), `axiomofmind/Moss-image-nsfw-uncensored-lora`
+    (`moss_xvstyle`), Sarcastic TOFU outfit LoRAs (`Patakha_Koli_Dress`, `Choli_&_Saya`, `Desi_Sensual_Vibes`,
+    `Desi_Gajra_Attire`), and opt-in DiT checkpoint swaps (`3013588` / `3015709` at `CFG=3.0`).
+- **ZeroGPU Allocation & VRAM Fit**: Text and image generation are serialized behind `SharedGPUScheduler`
+  inside `@spaces.GPU(size="large", duration=120)` (`48 GB` VRAM on ZeroGPU `large`, `34.30 GB` co-resident
+  peak with `Umranz/Shruti-Soft-2.6b`, and `enable_model_cpu_offload()` `20.72 GB` fallback). Set
+  `CIVITAI_API_KEY` as a runtime Space Secret to enable Civitai.red LoRA downloads; when absent, the
+  backend degrades gracefully to Hugging Face-only assets (`MOSS-Image-SFT` + HF LoRAs).
 - **Interactive UI**: Photos appear inline with an animated shimmer loading state, support
   a fullscreen click-to-zoom Lightbox modal with download, and are saved to a session
   **Memories** gallery drawer that clears on New Chat.
@@ -122,8 +134,8 @@ pinned revision. It does not prove that a ZeroGPU allocation succeeds.
 ## Verification
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
-node tests/frontend-lifecycle.mjs
+.\.venv\Scripts\python.exe -m pytest tests/test_moss_provider.py tests/test_image_backend.py tests/test_image_service.py tests/test_server.py tests/test_deployment.py -v
+node --test tests/frontend-lifecycle.mjs tests/multimodal-lifecycle.mjs
 ```
 
 For browser/API integration without downloading or running the model:
@@ -154,9 +166,11 @@ Publishing creates a missing Space directly with `private=False`,
 `space_sdk="gradio"`, and `space_hardware="zero-a10g"`. An existing target must
 already be public, use Gradio, and request ZeroGPU. The script refuses private,
 paid, CPU, or other hardware and has no fallback to those options. It uploads
-only `server.py`, `inference.py`, `chat_core.py`, `requirements.txt`, `README.md`,
-and frontend assets under `static/`. Tests, credentials, caches, and model weights
-are excluded. It prints the URL, upload commit, and runtime status; source upload
+only `server.py`, `inference.py`, `chat_core.py`, `visitors.py`, `image_service.py`,
+`image_backend.py`, `requirements.txt`, `README.md`, and frontend assets under
+`static/` (excluding `static/generated/` and `static/evaluation_*`). Tests,
+scripts, outputs, credentials, secrets (`CIVITAI_API_KEY`, `HF_VISITOR_TOKEN`),
+caches, and model weights are excluded. It prints the URL, upload commit, and runtime status; source upload
 does not itself mean the build or GPU test passed.
 
 The script checks the account creation timestamp when available and counts

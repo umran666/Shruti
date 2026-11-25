@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from image_service import (
     DEFAULT_TIMEOUT,
     IMAGE_MODEL_ID,
+    MOSS_MODEL_ID,
     QWEN_MODEL_REPO,
     SHRUTI_IDENTITY_ANCHOR,
     ImageConfig,
@@ -23,10 +24,18 @@ class TestImageService(unittest.TestCase):
     def test_default_config_loading(self):
         with patch.dict(os.environ, {}, clear=True):
             config = ImageConfig.from_env()
-            self.assertEqual(config.provider, "sd15")
-            self.assertEqual(config.model_id, IMAGE_MODEL_ID)
+            self.assertEqual(config.provider, "moss")
+            self.assertEqual(config.model_id, MOSS_MODEL_ID)
             self.assertTrue(config.fallback_enabled)
             self.assertEqual(config.timeout, DEFAULT_TIMEOUT)
+
+    def test_provider_model_id_resolution(self):
+        with patch.dict(os.environ, {"IMAGE_PROVIDER": "moss"}, clear=True):
+            self.assertEqual(ImageConfig.from_env().model_id, MOSS_MODEL_ID)
+        with patch.dict(os.environ, {"IMAGE_PROVIDER": "qwen"}, clear=True):
+            self.assertEqual(ImageConfig.from_env().model_id, QWEN_MODEL_REPO)
+        with patch.dict(os.environ, {"IMAGE_PROVIDER": "sd15"}, clear=True):
+            self.assertEqual(ImageConfig.from_env().model_id, IMAGE_MODEL_ID)
 
     def test_env_overrides(self):
         env = {

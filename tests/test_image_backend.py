@@ -14,7 +14,6 @@ from image_backend import (
     REFERENCE_FACECROP_IMAGE_PATH,
     REFERENCE_IMAGE_PATH,
     REGISTRY_FILE,
-    SHRUTI_CANONICAL_PROMPT,
     SHRUTI_SCENES,
     ImageRuntime,
     SD15MockPipeline,
@@ -32,10 +31,12 @@ class TestImageBackend(unittest.TestCase):
         REGISTRY_FILE.unlink(missing_ok=True)
 
     def test_build_image_prompt(self):
-        # Empty scene defaults to cozy bedroom selfie template
+        # Empty scene defaults to compact CLIP-77 candid selfie prompt
         prompt_empty = build_image_prompt("", is_selfie=True)
-        self.assertIn(SHRUTI_CANONICAL_PROMPT, prompt_empty)
-        self.assertIn("lavender cardigan", prompt_empty)
+        self.assertIn("young South Asian woman in her early 20s", prompt_empty)
+        self.assertIn("pretty Indian face", prompt_empty)
+        self.assertIn("dark wavy hair", prompt_empty)
+        self.assertIn("selfie", prompt_empty)
 
         # Non-empty selfie prompt includes scene and smartphone selfie style
         prompt_selfie = build_image_prompt("drinking coffee by the window", is_selfie=True)
@@ -191,7 +192,7 @@ class TestImageBackend(unittest.TestCase):
         res = runtime.generate(scene="portrait in a garden", is_selfie=False)
         self.assertEqual(res["status"], "COMPLETED")
         self.assertFalse(res["is_selfie"])
-        self.assertIn("natural candid portrait", res["prompt"])
+        self.assertIn("candid portrait", res["prompt"])
         self.assertNotIn("smartphone selfie", res["prompt"])
         self.assertNotIn("holding the phone", res["prompt"])
 
@@ -268,17 +269,17 @@ class TestImageBackend(unittest.TestCase):
         # Check IP-Adapter image passed to pipeline is the face crop
         self.assertIn("ip_adapter_image", pipe.last_call_kwargs)
         passed_img = pipe.last_call_kwargs["ip_adapter_image"]
-        self.assertEqual(passed_img.size, (524, 512))
+        self.assertEqual(passed_img.size, (524, 378))
 
     def test_load_image_runtime_ip_adapter_plus_face_configuration_r3(self):
-        """Test R3: load_image_runtime sets ip-adapter-plus-face_sd15.safetensors and scale 0.70."""
+        """Test R3: load_image_runtime sets ip-adapter-plus-face_sd15.safetensors and default scale 0.38."""
         mock_diffusers = MagicMock()
         mock_pipe = MagicMock()
         mock_diffusers.StableDiffusionPipeline.from_pretrained.return_value = mock_pipe
         mock_diffusers.AutoencoderKL.from_pretrained.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"diffusers": mock_diffusers}):
-            # Default scale 0.48
+            # Default scale 0.38
             with patch.dict(os.environ, {"IMAGE_MOCK": "0", "ENABLE_IP_ADAPTER": "true", "IMAGE_PROVIDER": "realistic_vision"}, clear=False):
                 os.environ.pop("IP_ADAPTER_SCALE", None)
                 with patch("torch.cuda.is_available", return_value=True):
@@ -289,7 +290,7 @@ class TestImageBackend(unittest.TestCase):
                         subfolder="models",
                         weight_name="ip-adapter-plus-face_sd15.safetensors",
                     )
-                    mock_pipe.set_ip_adapter_scale.assert_called_with(0.48)
+                    mock_pipe.set_ip_adapter_scale.assert_called_with(0.38)
 
             # Env override for scale
             with patch.dict(os.environ, {"IMAGE_MOCK": "0", "ENABLE_IP_ADAPTER": "true", "IP_ADAPTER_SCALE": "0.85", "IMAGE_PROVIDER": "realistic_vision"}, clear=False):
