@@ -181,6 +181,14 @@ test('classifyUserImageIntent handles bikini, black dress, and multi-attribute s
   const multiAttr = classify('photo of you in an oversized cream knit cardigan over floral camisole');
   assert.equal(multiAttr.is_explicit, true);
   assert.equal(multiAttr.scene, 'in an oversized cream knit cardigan over floral camisole');
+
+  const freePose = classify('I want a photo of you sitting on a cozy bed');
+  assert.equal(freePose.is_explicit, true);
+  assert.equal(freePose.is_selfie, false);
+
+  const actionClause = classify('I want a photo of you to walk through a flower garden');
+  assert.equal(actionClause.is_explicit, true);
+  assert.equal(actionClause.is_selfie, false);
 });
 
 test('User explicit scene is strictly authoritative over assistant [PHOTO: ...] tag', () => {

@@ -1,7 +1,8 @@
 """Unit tests for CPU ONNXIntentClassifier powered by Umranz/intent-classifier."""
 
 import pytest
-from chat_core import ONNXIntentClassifier, classify_image_intent, ImageIntent
+
+from chat_core import ImageIntent, ONNXIntentClassifier, classify_image_intent
 
 
 @pytest.fixture(scope="module")
@@ -99,3 +100,19 @@ def test_real_photo_requests_still_trigger(classifier, msg):
     assert label == "IMAGE_GENERATION"
     res = classify_image_intent(msg)
     assert res.is_explicit is True
+
+
+def test_free_pose_photo_and_indirect_right_now_routing(classifier):
+    free_pose = classify_image_intent("I want a photo of you sitting on a sunlit balcony holding coffee")
+    assert free_pose.is_explicit is True
+    assert free_pose.is_selfie is False
+    assert "sitting on a sunlit balcony" in free_pose.scene
+
+    free_action = classify_image_intent("I want a photo of you to walk in a lush botanical garden")
+    assert free_action.is_explicit is True
+    assert free_action.is_selfie is False
+
+    indirect = classify_image_intent("can i see you right now?")
+    assert indirect.is_explicit is True
+    assert indirect.scene == "candid portrait"
+    assert indirect.is_selfie is False

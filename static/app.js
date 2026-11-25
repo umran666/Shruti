@@ -238,9 +238,9 @@ function classifyUserImageIntent(message, history = null) {
     }
   }
 
-  const sceneMatch = /\b(?:(?:show me|send me|take|share|give me) )?(?:a )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)/i.exec(text)
-    || /\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)/i.exec(text)
-    || /\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)/i.exec(text);
+  const sceneMatch = /\b(?:(?:show me|send me|take|share|give me) )?(?:an? )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
+    || /\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
+    || /\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text);
   if (sceneMatch) {
     const matchedPrefix = sceneMatch[0].toLowerCase();
     const isSelfie = matchedPrefix.includes('selfie');

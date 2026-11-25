@@ -14,6 +14,7 @@ models:
   - axiomofmind/Moss-image-nsfw-uncensored-lora
   - axiomofmind/Moss-image-beauty-lora
   - akhaliq/MOSS-Image-Edit-HQ
+  - Umranz/intent-classifier
 ---
 
 # Shruti Soft Chat
@@ -84,8 +85,7 @@ Romantic guidance stays non-graphic. Model compliance still requires evaluation.
 The server prompt limits Shruti to personal conversation, emotional support,
 everyday experiences, and non-graphic romance. It instructs her to warmly redirect
 coding, homework, factual Q&A, translation, research, and work deliverables while
-still listening to feelings about work or study. This restriction applies across
-all tones and remains best effort; there is no separate intent classifier.
+still listening to feelings about work or study. This topic redirection relies on the persona prompt rather than a separate topic classifier; **on-demand photo routing** uses the CPU `ONNXIntentClassifier` ([Umranz/intent-classifier](https://huggingface.co/Umranz/intent-classifier)) with deterministic rules.
 
 Long replies use bounded rounded corners and wrap inside the transcript. Streaming
 follows the newest reply while the reader is near the bottom; scrolling upward

@@ -321,9 +321,9 @@ _ENGLISH_EXPLICIT_SELFIE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_SCENE_REQUEST = re.compile(
-    r"\b(?:(?:show me|send me|take|share|give me) )?(?:a )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|with|wearing|drinking|eating|doing) .+)"
-    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|with|wearing|drinking|eating|doing) .+)"
-    r"|\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|with|wearing|drinking|eating|doing) .+)",
+    r"\b(?:(?:show me|send me|take|share|give me) )?(?:an? )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
+    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
+    r"|\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)",
     re.IGNORECASE,
 )
 _AMBIGUOUS_PHOTO = re.compile(r"\b(?:photo|selfie|picture|pic|snap|tasveer)s?\b", re.IGNORECASE)

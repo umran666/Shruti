@@ -154,6 +154,25 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(resp_none.status_code, 200)
             self.assertFalse(resp_none.json()["is_explicit"])
 
+    def test_chat_photo_ack_avoids_awkward_long_or_preposition_prefixes(self):
+        app = create_app()
+        chat_fn, _ = app._deferred_apis[0]
+
+        async def _collect(msg: str) -> str:
+            out = ""
+            async for chunk in chat_fn(msg, "Umran", []):
+                out = chunk
+            return out
+
+        long_reply = asyncio.run(
+            _collect("I want a photo of you to walk slowly down a quiet candlelit marble staircase in a red gown")
+        )
+        self.assertEqual(long_reply, "I'd love to! Taking that photo for you right now... 📸✨")
+        self.assertNotIn("in to ", long_reply)
+
+        undress_reply = asyncio.run(_collect("photo of you in undress?"))
+        self.assertEqual(undress_reply, "I'd love to! Taking that photo for you right now... 📸✨")
+
     def test_session_scoped_private_image_view_authorization(self):
         # Create a temporary dummy image file
         tmp_dir = Path(__file__).resolve().parent.parent / ".cache" / "private_generated"

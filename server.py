@@ -489,19 +489,23 @@ def create_app(
         overridden = False
 
         if is_explicit:
-            if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                clean_ack_scene = intent_res.scene.strip().lower().removeprefix("in ").strip()
-                if clean_ack_scene in ("nude", "naked", "topless", "undress", "undressed", "nudes"):
-                    yield "I'd love to! Taking that photo for you right now... 📸✨"
-                else:
-                    scene_desc = intent_res.scene
-                    if not scene_desc.startswith("in ") and not scene_desc.startswith("under ") and not scene_desc.startswith("wearing "):
-                        scene_desc = f"in {scene_desc}"
-                    yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
+            raw_scene = (intent_res.scene or "").strip()
+            clean_ack_scene = raw_scene.lower().removeprefix("in ").removeprefix("to ").strip()
+            if (
+                raw_scene
+                and raw_scene not in ("candid smartphone selfie", "candid portrait")
+                and clean_ack_scene not in ("nude", "naked", "topless", "undress", "undressed", "nudes", "right now", "right now?")
+                and len(raw_scene) <= 55
+                and not raw_scene.lower().startswith(("to ", "close-up", "full-body"))
+            ):
+                scene_desc = raw_scene
+                if not scene_desc.startswith("in ") and not scene_desc.startswith("under ") and not scene_desc.startswith("wearing "):
+                    scene_desc = f"in {scene_desc}"
+                yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
             elif intent_res.is_selfie:
                 yield "I'd love to! Taking a sweet selfie for you right now... 📸✨"
             else:
-                yield "I'd love to! Snapping a photo for you right now... 📸✨"
+                yield "I'd love to! Taking that photo for you right now... 📸✨"
             return
 
         yielded_any = False
