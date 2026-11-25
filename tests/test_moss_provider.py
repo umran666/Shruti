@@ -351,20 +351,66 @@ class TestMOSSLoRALoaderAndCheckpoints(unittest.TestCase):
 
 class TestMOSSSelectionAndEditPatch(unittest.TestCase):
     def test_selfie_armv5_vs_free_pose_and_mutual_exclusions(self):
-        # 1. SFW selfie -> armV5 Selfie/Identity-Locked mode (1024x1024, no Beauty)
+        # 1. Auto SFW selfie -> prompt_only Free-Pose default (832x1216, Beauty, no armV5)
         plan_selfie = select_moss_loras(
             "cozy bedroom selfie",
             is_selfie=True,
             has_reference_image=True,
         )
-        self.assertEqual(plan_selfie["identity_mode"], "armV5")
-        self.assertEqual((plan_selfie["width"], plan_selfie["height"]), (1024, 1024))
+        self.assertEqual(plan_selfie["identity_mode"], "prompt_only")
+        self.assertEqual((plan_selfie["width"], plan_selfie["height"]), (832, 1216))
         self.assertEqual(plan_selfie["steps"], 8)
         self.assertEqual(plan_selfie["guidance_scale"], 1.0)
         self.assertEqual(plan_selfie["uncond_skip_layers"], ())
         selfie_keys = [k for k, _ in plan_selfie["loras"]]
-        self.assertIn("armV5", selfie_keys)
-        self.assertNotIn("beauty", selfie_keys)
+        self.assertNotIn("armV5", selfie_keys)
+        self.assertIn("beauty", selfie_keys)
+
+        # Explicit armV5 opt-in via identity_mode="armV5" and explicit loras=["armV5", ...] preserved
+        plan_optin_mode = select_moss_loras(
+            "cozy bedroom selfie",
+            is_selfie=True,
+            identity_mode="armV5",
+            has_reference_image=True,
+        )
+        self.assertEqual(plan_optin_mode["identity_mode"], "armV5")
+        self.assertEqual((plan_optin_mode["width"], plan_optin_mode["height"]), (1024, 1024))
+        optin_mode_keys = [k for k, _ in plan_optin_mode["loras"]]
+        self.assertIn("armV5", optin_mode_keys)
+        self.assertNotIn("beauty", optin_mode_keys)
+
+        plan_optin_lora = select_moss_loras(
+            "cozy bedroom selfie",
+            is_selfie=True,
+            loras=["armV5", "turbo_8step_latest_f32"],
+            has_reference_image=True,
+        )
+        self.assertEqual(plan_optin_lora["identity_mode"], "armV5")
+        self.assertEqual((plan_optin_lora["width"], plan_optin_lora["height"]), (1024, 1024))
+        self.assertIn("armV5", [k for k, _ in plan_optin_lora["loras"]])
+
+        # Store selfie prompt-only prioritizes scene/location ahead of long facial identity block
+        plan_store = select_moss_loras(
+            "Send me a selfie picture of yours on a store",
+            is_selfie=True,
+            has_reference_image=True,
+        )
+        self.assertEqual(plan_store["identity_mode"], "prompt_only")
+        enriched_store, is_store_selfie = enrich_scene_prompt(
+            "Send me a selfie picture of yours on a store",
+            is_selfie=True,
+        )
+        self.assertTrue(is_store_selfie)
+        self.assertIn("store", enriched_store.lower())
+        self.assertNotIn("yours", enriched_store.lower())
+        prompt_store = build_moss_prompt(
+            enriched_store,
+            is_selfie=True,
+            identity_mode=plan_store["identity_mode"],
+            active_loras=plan_store["loras"],
+        )
+        self.assertIn("moss_beauty_style", prompt_store)
+        self.assertLess(prompt_store.lower().index("store"), prompt_store.lower().index("oval face"))
 
         # Hard guard: explicit armV5 + beauty raises ValueError
         with self.assertRaisesRegex(ValueError, "armV5.*Beauty|Beauty.*armV5"):

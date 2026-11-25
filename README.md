@@ -100,15 +100,19 @@ or via the **📸** camera button in the input bar.
 - **MOSS-Image-SFT Backend & Identity Modes (`IMAGE_PROVIDER=moss`)**: Photo generation uses
   [`OpenMOSS-Team/MOSS-Image-SFT`](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) via
   `MOSSImageProvider`, supporting two identity conditioning modes:
-  - **Selfie / Identity-Locked mode (`armV5`)**: Uses `akhaliq/MOSS-Image-Edit-HQ` (`armV5.safetensors`)
-    with `static/shruti_identity_facecrop.png` via `MOSSImageEditPatch` (`Picture 1:` VLM + `ref_latents`).
-    Preserves Shruti's exact reference face without clothing bleed, with the known `armV5` tradeoff that
-    the tight selfie head crop/pose is locked to the reference image (never stacked with the Beauty LoRA).
-  - **Free-Pose / Scene mode**: Uses `SHRUTI_IDENTITY_PROMPT` + `MOSSLoRALoader` (`MultiLoRALinear` FP32
-    accumulation) with 4/8-step DMD Turbo LoRAs (`8`-step default, `CFG=1.0`), `Moss-RealismEnhancer-V1`,
-    `axiomofmind/Moss-image-beauty-lora` (`moss_beauty_style`), `axiomofmind/Moss-image-nsfw-uncensored-lora`
-    (`moss_xvstyle`), Sarcastic TOFU outfit LoRAs (`Patakha_Koli_Dress`, `Choli_&_Saya`, `Desi_Sensual_Vibes`,
-    `Desi_Gajra_Attire`), and opt-in DiT checkpoint swaps (`3013588` / `3015709` at `CFG=3.0`).
+  - **Free-Pose / Scene mode (`prompt_only`, default for `identity_mode="auto"`)**: Used by default for all
+    automatic chat photos and selfies (`832x1216`) so the prompt controls pose, framing, outfit, and location
+    (with the requested scene placed ahead of `SHRUTI_IDENTITY_PROMPT` and without cloning the reference photo).
+    Accumulates LoRAs via `MOSSLoRALoader` (`MultiLoRALinear` FP32): 4/8-step DMD Turbo LoRAs (`8`-step default,
+    `CFG=1.0`), `Moss-RealismEnhancer-V1`, `axiomofmind/Moss-image-beauty-lora` (`moss_beauty_style`),
+    `axiomofmind/Moss-image-nsfw-uncensored-lora` (`moss_xvstyle`), Sarcastic TOFU outfit LoRAs
+    (`Patakha_Koli_Dress`, `Choli_&_Saya`, `Desi_Sensual_Vibes`, `Desi_Gajra_Attire`), and opt-in DiT checkpoint
+    swaps (`3013588` / `3015709` at `CFG=3.0`).
+  - **Identity-Locked mode (`armV5`, explicit opt-in)**: Opt in explicitly via
+    `identity_mode="armV5"` / `"edit"` / `"identity_locked"` or `loras=["armV5", ...]`. Uses
+    `akhaliq/MOSS-Image-Edit-HQ` (`armV5.safetensors`) with `static/shruti_identity_facecrop.png` via
+    `MOSSImageEditPatch` (`Picture 1:` VLM + `ref_latents`), keeping the exact tight reference framing/crop
+    (never stacked with the Beauty LoRA).
 - **ZeroGPU Allocation & VRAM Fit**: Text and image generation are serialized behind `SharedGPUScheduler`
   inside `@spaces.GPU(size="large", duration=120)` (`48 GB` VRAM on ZeroGPU `large`, `34.30 GB` co-resident
   peak with `Umranz/Shruti-Soft-2.6b`, and `enable_model_cpu_offload()` `20.72 GB` fallback). Set

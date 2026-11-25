@@ -238,13 +238,14 @@ function classifyUserImageIntent(message, history = null) {
     }
   }
 
-  const sceneMatch = /\b(?:(?:show me|send me|take|share|give me) )?(?:an? )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
-    || /\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s? of (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
+  const sceneMatch = /\b(?:show me|send me|take|share|give me) (?:(?:a|an|your|ur) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
+    || /\b(?:(?:a|an|your|ur) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s? of (?:you|yourself|urself|yours|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
+    || /\b(?:imagine|generate|draw|create) (?:an? )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
     || /\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text);
   if (sceneMatch) {
     const matchedPrefix = sceneMatch[0].toLowerCase();
     const isSelfie = matchedPrefix.includes('selfie');
-    const rawScene = (sceneMatch[1] || sceneMatch[2] || sceneMatch[3] || '').trim().replace(/[.?! ]+$/, '');
+    const rawScene = (sceneMatch[1] || sceneMatch[2] || sceneMatch[3] || sceneMatch[4] || '').trim().replace(/[.?! ]+$/, '');
     return { is_explicit: true, scene: rawScene, is_selfie: isSelfie };
   }
 
@@ -254,7 +255,7 @@ function classifyUserImageIntent(message, history = null) {
   }
 
   const hindiSelfie = /\b(?:apni|apna|tumhari|teri) (?:photo|pic|picture|selfie|tasveer|tasvir)\b|\b(?:ek )?(?:selfie|photo|pic|tasveer) (?:bhejo|bhej|bhejiye|dikhao|send karo|share karo|de do|do|dedo)\b|\bmujhe (?:tumhari|apni) (?:photo|pic|selfie) (?:chahiye|dekhni)\b|\b(?:apni|apna) (?:photo|pic|selfie) (?:dikhao|send karo|bhejo|de do|do)\b|\bek (?:selfie|photo|pic)\b/i;
-  const englishSelfie = /\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:a |your |ur )?(?:photo|selfie|picture|pic|snap|photograph)\b|\b(?:can i see|let me see|wanna see|want to see) (?:a |your |ur )?(?:photo|selfie|picture|pic|face|dress|saree|outfit|clothes|body|boobs|breasts|tits|lingerie)\b|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b|\b(?:send|give|show|drop|post|share)(?: me)?(?: a| some| your| ur)? nudes?\b|\b(?:take off|remove) (?:your |ur |all )?(?:clothes|outfit|dress|shirt|top|saree|bra|panties)\b|\b(?:get (?:naked|undressed)|undress|strip|naked)\b|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b|\b(?:(?:a|an|one|your|ur|the) )?(?:photo|selfie|picture|pic|snap|photograph) of (?:you|yourself|urself|shruti)\b|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b|\b(?:selfie|photo|pic) (?:please|plz|pls)\b/i;
+  const englishSelfie = /\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:a |your |ur )?(?:photo|selfie|picture|pic|snap|photograph)\b|\b(?:can i see|let me see|wanna see|want to see) (?:a |your |ur )?(?:photo|selfie|picture|pic|face|dress|saree|outfit|clothes|body|boobs|breasts|tits|lingerie)\b|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b|\b(?:send|give|show|drop|post|share)(?: me)?(?: a| some| your| ur)? nudes?\b|\b(?:take off|remove) (?:your |ur |all )?(?:clothes|outfit|dress|shirt|top|saree|bra|panties)\b|\b(?:get (?:naked|undressed)|undress|strip|naked)\b|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b|\b(?:(?:a|an|one|your|ur|the) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|snap|photograph) of (?:you|yourself|urself|yours|shruti)\b|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b|\b(?:selfie|photo|pic) (?:please|plz|pls)\b/i;
 
   if (englishSelfie.test(text) || hindiSelfie.test(text)) {
     return { is_explicit: true, scene: 'candid smartphone selfie', is_selfie: true };

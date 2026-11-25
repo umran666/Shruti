@@ -173,6 +173,22 @@ class ServerTests(unittest.TestCase):
         undress_reply = asyncio.run(_collect("photo of you in undress?"))
         self.assertEqual(undress_reply, "I'd love to! Taking that photo for you right now... 📸✨")
 
+        store_reply = asyncio.run(_collect("Send me a selfie picture of yours on a store"))
+        self.assertEqual(store_reply, "I'd love to! Taking that photo on a store for you right now... 📸✨")
+        self.assertNotIn("yours", store_reply.lower())
+        self.assertNotIn("in on a store", store_reply.lower())
+
+        with TestClient(app) as client:
+            intent_resp = client.post(
+                "/api/image/intent",
+                json={"message": "Send me a selfie picture of yours on a store", "history": []},
+            )
+            self.assertEqual(intent_resp.status_code, 200)
+            intent_data = intent_resp.json()
+            self.assertTrue(intent_data["is_explicit"])
+            self.assertTrue(intent_data["is_selfie"])
+            self.assertEqual(intent_data["scene"], "on a store")
+
     def test_session_scoped_private_image_view_authorization(self):
         # Create a temporary dummy image file
         tmp_dir = Path(__file__).resolve().parent.parent / ".cache" / "private_generated"

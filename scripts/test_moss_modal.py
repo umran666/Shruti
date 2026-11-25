@@ -253,6 +253,7 @@ def run_e2e_suite() -> dict[str, Any]:
             {
                 "scene": "wearing an elegant red saree with gold border, indoors near soft daylight",
                 "is_selfie": True,
+                "identity_mode": "armV5",
                 "seed": 5101,
             },
             {"identity_mode": "armV5", "required_loras": ["armV5", "turbo_8step_latest_f32", "realism_enhancer"], "checkpoint": None},
@@ -359,7 +360,7 @@ def run_e2e_suite() -> dict[str, Any]:
                 "is_selfie": e2e_intent.is_selfie,
                 "seed": 5112,
             },
-            {"identity_mode": "armV5", "required_loras": ["armV5", "turbo_8step_latest_f32", "realism_enhancer"], "checkpoint": None},
+            {"identity_mode": "prompt_only", "required_loras": ["turbo_8step_latest_f32", "realism_enhancer", "beauty"], "checkpoint": None},
         ),
     ]
 

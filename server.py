@@ -499,7 +499,10 @@ def create_app(
                 and not raw_scene.lower().startswith(("to ", "close-up", "full-body"))
             ):
                 scene_desc = raw_scene
-                if not scene_desc.startswith("in ") and not scene_desc.startswith("under ") and not scene_desc.startswith("wearing "):
+                if not scene_desc.lower().startswith((
+                    "in ", "at ", "on ", "by ", "near ", "inside ", "outside ",
+                    "under ", "wearing ", "holding ", "with ", "beside ",
+                )):
                     scene_desc = f"in {scene_desc}"
                 yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
             elif intent_res.is_selfie:

@@ -116,3 +116,16 @@ def test_free_pose_photo_and_indirect_right_now_routing(classifier):
     assert indirect.is_explicit is True
     assert indirect.scene == "candid portrait"
     assert indirect.is_selfie is False
+
+
+def test_store_selfie_and_contextual_pronoun_scene_extraction(classifier):
+    store_selfie = classify_image_intent("Send me a selfie picture of yours on a store")
+    assert store_selfie.is_explicit is True
+    assert store_selfie.is_selfie is True
+    assert store_selfie.scene == "on a store"
+    assert "yours" not in store_selfie.scene.lower()
+
+    keep_yours = classify_image_intent("Send me a photo of you holding a mug like yours in a garden")
+    assert keep_yours.is_explicit is True
+    assert keep_yours.is_selfie is False
+    assert "like yours" in keep_yours.scene.lower()

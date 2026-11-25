@@ -213,6 +213,33 @@ class TestMultiSlotSemanticParser(unittest.TestCase):
         scene_35mm = parse_structured_scene("35mm photo in cafe")
         self.assertIn("35mm", scene_35mm.camera or "")
 
+    def test_parse_everyday_locations_and_contextual_pronoun_cleanup(self):
+        """Parses store/mall/kitchen/gym/pool/car and strips 'of yours' contextually without global strip."""
+        store_query = "Send me a selfie picture of yours on a store"
+        store_scene = parse_structured_scene(store_query, is_selfie=True)
+        self.assertEqual(store_scene.scene_type, "selfie")
+        self.assertIn("store", (store_scene.location or "").lower())
+        self.assertIsNone(store_scene.residual_attributes)
+        enriched_store, _ = enrich_scene_prompt(store_query, is_selfie=True)
+        self.assertIn("store", enriched_store.lower())
+        self.assertNotIn("yours", enriched_store.lower())
+
+        for q, expected_kw in (
+            ("selfie in a supermarket", "store"),
+            ("photo inside the shopping mall", "mall"),
+            ("photo in a modern home kitchen", "kitchen"),
+            ("selfie at the gym", "gym"),
+            ("photo by the swimming pool", "pool"),
+            ("selfie sitting inside a car", "car"),
+        ):
+            parsed = parse_structured_scene(q)
+            self.assertIn(expected_kw, (parsed.location or "").lower(), f"Missing {expected_kw!r} for {q!r}")
+
+        # Safeguard: standalone 'yours' inside scene content is NOT globally stripped
+        keep_scene = parse_structured_scene("holding a mug like yours in a garden")
+        self.assertEqual(keep_scene.location, "botanical garden")
+        self.assertIn("yours", (keep_scene.residual_attributes or "").lower())
+
 
 class TestMutualExclusionRules(unittest.TestCase):
     """Test mutual exclusion enforcement between contradictory visual cues."""

@@ -203,3 +203,23 @@ test('User explicit scene is strictly authoritative over assistant [PHOTO: ...] 
   assert.notEqual(photoScene, 'casual clothes in bedroom');
 });
 
+test('classifyUserImageIntent extracts contextual pronoun scenes like "of yours on a store"', () => {
+  const fnMatch = jsContent.match(/function classifyUserImageIntent\([\s\S]*?\n\}/);
+  assert.ok(fnMatch, 'classifyUserImageIntent must exist in app.js');
+  const classify = new Function(`${fnMatch[0]}; return classifyUserImageIntent;`)();
+
+  const storeSelfie = classify('Send me a selfie picture of yours on a store');
+  assert.equal(storeSelfie.is_explicit, true);
+  assert.equal(storeSelfie.is_selfie, true);
+  assert.equal(storeSelfie.scene, 'on a store');
+
+  const sweetSelfie = classify('Can you take a selfie for me? 💕');
+  assert.equal(sweetSelfie.is_explicit, true);
+  assert.equal(sweetSelfie.is_selfie, true);
+
+  const keepYours = classify('photo of you holding a mug like yours in a garden');
+  assert.equal(keepYours.is_explicit, true);
+  assert.equal(keepYours.is_selfie, false);
+  assert.ok(keepYours.scene.includes('like yours'));
+});
+

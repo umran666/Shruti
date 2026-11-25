@@ -576,14 +576,10 @@ def select_moss_loras(
                 raise ValueError("Cannot stack armV5 with Beauty LoRA ('beauty'): causes reference clothing/background bleed.")
             use_arm_v5 = ("armV5" in avail_set) and has_ref and (resolved_ckpt is None)
         elif id_mode_norm == "auto":
-            use_arm_v5 = (
-                bool(is_selfie)
-                and not is_nsfw
-                and not outfit_loras
-                and resolved_ckpt is None
-                and ("armV5" in avail_set)
-                and has_ref
-            )
+            # Default to Free-Pose prompt_only for all automatic photos/selfies so prompts
+            # control pose, framing, outfit, and background without reference cloning.
+            # Explicit opt-in via identity_mode="armV5"/"edit"/"identity_locked" or loras=["armV5"] still works.
+            use_arm_v5 = False
         else:
             use_arm_v5 = False
 
@@ -750,11 +746,35 @@ def build_moss_prompt(
             else:
                 body = f"{shot_lead}, {compact_identity}, {body_style}"
         else:
-            style_block = SHRUTI_SELFIE_STYLE_PROMPT if is_selfie else SHRUTI_PHOTO_STYLE_PROMPT
-            if clean_scene:
-                body = f"{SHRUTI_IDENTITY_PROMPT}, {clean_scene}, {style_block}"
+            raw_style = SHRUTI_SELFIE_STYLE_PROMPT if is_selfie else SHRUTI_PHOTO_STYLE_PROMPT
+            generic_scenes = {"", "candid smartphone selfie", "candid portrait"}
+            scene_norm = clean_scene.strip().lower()
+            has_specific_scene = bool(clean_scene) and scene_norm not in generic_scenes
+            if has_specific_scene:
+                # Filter close-up/blur cues so requested backgrounds (e.g. stores, outdoors) stay visible.
+                style_parts = [
+                    part.strip()
+                    for part in raw_style.split(",")
+                    if part.strip()
+                    and not any(
+                        tok in part.lower()
+                        for tok in ("close-up", "background blur", "shallow depth of field")
+                    )
+                ]
+                style_block = ", ".join(style_parts) if style_parts else "natural candid lighting, crisp focus"
+                shot_lead = (
+                    "candid smartphone selfie showing her face, upper body, and surrounding setting clearly"
+                    if is_selfie
+                    else "candid natural photograph showing her pose, outfit, and surrounding setting clearly"
+                )
+                body = f"{shot_lead}, {clean_scene}, {SHRUTI_IDENTITY_PROMPT}, {style_block}"
             else:
-                body = f"{SHRUTI_IDENTITY_PROMPT}, {style_block}"
+                fresh_lead = (
+                    "fresh candid smartphone selfie, varied cozy indoor setting, natural casual outfit"
+                    if is_selfie
+                    else "fresh candid portrait photograph, natural setting, casual outfit"
+                )
+                body = f"{fresh_lead}, {SHRUTI_IDENTITY_PROMPT}, {raw_style}"
 
     if triggers:
         return f"{', '.join(triggers)}, {body}"
@@ -1198,8 +1218,9 @@ def parse_structured_scene(
     has_festival = bool(re.search(r"\b(?:festival|fireworks|celebration|mela|diwali)\b", lower))
     has_mountain = bool(re.search(r"\b(?:mountain\s+overlook|mountain|mountains|hills?|alpine|peaks?)\b", lower))
     has_street = bool(re.search(r"\b(?:city\s+street|street|urban|paris)\b", lower))
+    has_pool = bool(re.search(r"\b(?:swimming\s+pool|poolside|pool)\b", lower))
 
-    is_outdoor = has_garden or has_beach or has_rooftop or has_balcony or has_festival or has_mountain or has_street
+    is_outdoor = has_garden or has_beach or has_rooftop or has_balcony or has_festival or has_mountain or has_street or has_pool
 
     location: str | None = None
     if is_outdoor:
@@ -1217,6 +1238,8 @@ def parse_structured_scene(
             location = "scenic mountain overlook"
         elif has_street:
             location = "city street"
+        elif has_pool:
+            location = "poolside"
     else:
         if re.search(r"\b(?:cozy\s+bedroom|bedroom|bed)\b", lower):
             location = "cozy bedroom"
@@ -1230,6 +1253,20 @@ def parse_structured_scene(
             location = "library"
         elif re.search(r"\b(?:coffee\s+shop|cafe)\b", lower):
             location = "cafe"
+        elif re.search(r"\b(?:shopping\s+mall|mall)\b", lower):
+            location = "shopping mall"
+        elif re.search(r"\b(?:supermarket|grocery\s+store)\b", lower):
+            location = "grocery store"
+        elif re.search(r"\b(?:department\s+store|retail\s+store|convenience\s+store|store|boutique)\b|(?<!coffee\s)(?<!book)\bshop\b", lower):
+            location = "retail store"
+        elif re.search(r"\bkitchen\b", lower):
+            location = "kitchen"
+        elif re.search(r"\b(?:gym|fitness\s+center|fitness\s+studio|workout\s+room)\b", lower):
+            location = "gym"
+        elif re.search(r"\b(?:inside\s+(?:a|the)\s+car|in\s+(?:a|the)\s+car|car\s+interior|car)\b", lower):
+            location = "car interior"
+        elif re.search(r"\b(?:photo\s+studio|art\s+studio|dance\s+studio|studio)\b(?!\s+lighting)", lower):
+            location = "studio"
         elif re.search(r"\b(?:indoors?|indoor|modern\s+room|living\s+room)\b", lower):
             location = "bright modern room"
         elif "autumn leaves" in lower:
@@ -1272,7 +1309,7 @@ def parse_structured_scene(
     # 5. Residual unparsed attributes extraction
     # Mask all recognized tokens to discover user-specified accessories, actions, or arbitrary attributes
     all_known_patterns = [
-        r"\b(?:send(?:\s+me)?(?:\s+(?:a|an|your|ur))?|can\s+you\s+(?:take|send)(?:\s+(?:a|an|your|ur))?|take(?:\s+(?:a|an|your|ur))?|generate(?:\s+(?:an?|your))?\s+image\s+of|i\s+want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|i\s+wanna\s+see(?:\s+(?:a|an|you|your|ur))?|wanna\s+see(?:\s+(?:a|an|you|your|ur))?|can\s+i\s+see(?:\s+(?:a|an|you|your|ur))?|let\s+me\s+see(?:\s+(?:a|an|you|your|ur))?|show\s+me(?:\s+(?:a|an|you|your|ur))?|give\s+me(?:\s+(?:a|an|you|your|ur))?|drop(?:\s+(?:a|an|you|your|ur))?|right\s+now|right\s+here|at\s+the\s+moment|your\s+photo|selfie\s+of\s+you|pic\s+of\s+yourself|picture\s+of\s+you|photo\s+of\s+you|selfies?|portraits?|photos?|pictures?|pics?)\b",
+        r"\b(?:send(?:\s+me)?(?:\s+(?:a|an|your|ur))?|can\s+you\s+(?:take|send)(?:\s+(?:a|an|your|ur))?|take(?:\s+(?:a|an|your|ur))?|generate(?:\s+(?:an?|your))?\s+image\s+of|i\s+want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|want\s+to\s+see(?:\s+(?:a|an|you|your|ur))?|i\s+wanna\s+see(?:\s+(?:a|an|you|your|ur))?|wanna\s+see(?:\s+(?:a|an|you|your|ur))?|can\s+i\s+see(?:\s+(?:a|an|you|your|ur))?|let\s+me\s+see(?:\s+(?:a|an|you|your|ur))?|show\s+me(?:\s+(?:a|an|you|your|ur))?|give\s+me(?:\s+(?:a|an|you|your|ur))?|drop(?:\s+(?:a|an|you|your|ur))?|right\s+now|right\s+here|at\s+the\s+moment|your\s+photo|(?:selfie(?:\s+(?:picture|photo|pic|portrait|snap))?|portraits?|photos?|pictures?|pics?|snap|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))?|(?:shopping\s+mall|mall|supermarket|grocery\s+store|department\s+store|retail\s+store|convenience\s+store|store|boutique|(?<!coffee\s)(?<!book)shop|kitchen|gym|fitness\s+center|fitness\s+studio|workout\s+room|swimming\s+pool|poolside|pool|car\s+interior|car|(?:photo|art|dance)\s+studio|studio(?!\s+lighting)))\b",
         r"\b(?:85mm\s*(?:portrait\s*lens|lens)?|35mm\s*(?:natural\s*photography\s*lens|lens)?|close-up\s+smartphone\s+camera|smartphone\s*camera|smartphone)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:patakha\s*koli(?:\s+(?:dress|saree|sari|choli))?|koli\s+(?:dress|saree|sari|choli)|marathi\s+koli)\b",
         r"\b(?:wearing\s+(?:an?\s+)?|in\s+(?:an?\s+)?)?(?:choli\s*(?:&|and)\s*saya|saya\s*(?:&|and)\s*choli|choli\s+saya|saya)\b",
@@ -1520,6 +1557,22 @@ def enrich_scene_prompt(user_text: str, is_selfie: bool | None = None) -> tuple[
             components.append("in a cozy aesthetic bedroom with warm ambient decor and soft fairy lights")
         elif "street" in loc:
             components.append("on a scenic city street with pleasant urban architecture in the background")
+        elif "mall" in loc:
+            components.append("inside a bright stylish shopping mall with storefronts and warm ambient lights in the background")
+        elif "grocery" in loc or "supermarket" in loc:
+            components.append("in a brightly lit grocery store aisle surrounded by stocked shelves in the background")
+        elif "store" in loc:
+            components.append("in a brightly lit retail store with merchandise displays and aisles clearly visible in the background")
+        elif "kitchen" in loc:
+            components.append("in a warm modern home kitchen with sunlit countertops in the background")
+        elif "gym" in loc:
+            components.append("in a modern bright gym with mirrors and fitness equipment in the background")
+        elif "pool" in loc:
+            components.append("by a sunlit swimming pool with shimmering water in the background")
+        elif "car" in loc:
+            components.append("seated inside a modern car interior with daylight through the window")
+        elif "studio" in loc:
+            components.append("in a well-lit creative indoor studio space")
         elif "bright modern room" in loc or "modern room" in loc:
             components.append("indoors in a comfortable bright modern room")
         else:

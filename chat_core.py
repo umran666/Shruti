@@ -311,7 +311,7 @@ _ENGLISH_EXPLICIT_SELFIE = re.compile(
     r"|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b"
     r"|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b"
     r"|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b"
-    r"|\b(?:(?:a|an|one|your|ur|the) )?(?:photo|selfie|picture|pic|snap|photograph) of (?:you|yourself|urself|shruti)\b"
+    r"|\b(?:(?:a|an|one|your|ur|the) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|snap|photograph) of (?:you|yourself|urself|yours|shruti)\b"
     r"|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b"
     r"|\b(?:selfie|photo|pic) (?:please|plz|pls)\b"
     r"|\b(?:send|give|show|drop|post|share|take)(?: me)?(?: a| some| your| ur)? nudes?\b"
@@ -321,8 +321,8 @@ _ENGLISH_EXPLICIT_SELFIE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_SCENE_REQUEST = re.compile(
-    r"\b(?:(?:show me|send me|take|share|give me) )?(?:an? )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
-    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:photo|picture|pic|selfie|portrait|image)s?(?: of (?:you|yourself|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
+    r"\b(?:(?:show me|send me|take|share|give me) )?(?:an? )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
+    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
     r"|\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)",
     re.IGNORECASE,
 )
