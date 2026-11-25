@@ -1837,14 +1837,14 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
 
 
 def normalize_civitai_url(url: str) -> str:
-    """Rewrite exact/subdomain civitai.com URLs to civitai.red without touching unrelated domains."""
+    """Rewrite Civitai web/API civitai.com hosts to civitai.red without touching CDN hosts like b2.civitai.com."""
     from urllib.parse import urlparse, urlunparse
 
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if host == "civitai.com":
         new_host = "civitai.red"
-    elif host.endswith(".civitai.com"):
+    elif host in ("www.civitai.com", "api.civitai.com"):
         new_host = host[: -len("civitai.com")] + "civitai.red"
     else:
         return url
@@ -1860,14 +1860,18 @@ def normalize_civitai_url(url: str) -> str:
 
 
 def is_allowed_civitai_auth_url(url: str) -> bool:
-    """Return True only for HTTPS requests to civitai.red / civitai.com or their subdomains."""
+    """Return True only for HTTPS requests to Civitai web/API hosts (excluding CDN hosts like b2.civitai.com)."""
     from urllib.parse import urlparse
 
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    return parsed.scheme == "https" and (
-        host in ("civitai.red", "civitai.com")
-        or host.endswith((".civitai.red", ".civitai.com"))
+    return parsed.scheme == "https" and host in (
+        "civitai.red",
+        "www.civitai.red",
+        "api.civitai.red",
+        "civitai.com",
+        "www.civitai.com",
+        "api.civitai.com",
     )
 
 

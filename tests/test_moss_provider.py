@@ -473,6 +473,10 @@ class TestCivitaiDownloadSecurity(unittest.TestCase):
             "https://civitai.red/api/download/models/123",
         )
         self.assertEqual(
+            normalize_civitai_url("https://b2.civitai.com/file/civitai-modelfiles/model.safetensors?Authorization=sig"),
+            "https://b2.civitai.com/file/civitai-modelfiles/model.safetensors?Authorization=sig",
+        )
+        self.assertEqual(
             normalize_civitai_url("https://evilcivitai.com/api/download/models/123"),
             "https://evilcivitai.com/api/download/models/123",
         )
@@ -480,6 +484,7 @@ class TestCivitaiDownloadSecurity(unittest.TestCase):
         self.assertTrue(is_allowed_civitai_auth_url("https://civitai.red/api/download/models/1"))
         self.assertTrue(is_allowed_civitai_auth_url("https://api.civitai.red/v1/models"))
         self.assertTrue(is_allowed_civitai_auth_url("https://civitai.com/api/download/models/1"))
+        self.assertFalse(is_allowed_civitai_auth_url("https://b2.civitai.com/file/civitai-modelfiles/x.safetensors"))
         self.assertFalse(is_allowed_civitai_auth_url("http://civitai.red/api/download/models/1"))
         self.assertFalse(is_allowed_civitai_auth_url("https://evilcivitai.red/api/download/models/1"))
         self.assertFalse(is_allowed_civitai_auth_url("https://b2cdn.example.com/file.safetensors"))
@@ -491,7 +496,7 @@ class TestCivitaiDownloadSecurity(unittest.TestCase):
         def handler_ok(request: httpx.Request) -> httpx.Response:
             seen_headers.append((str(request.url), request.headers.get("authorization")))
             if request.url.host == "civitai.red":
-                return httpx.Response(302, headers={"location": "https://cdn.example.net/weights.safetensors"})
+                return httpx.Response(307, headers={"location": "https://b2.civitai.com/file/civitai-modelfiles/weights.safetensors?Authorization=signed"})
             return httpx.Response(200, content=valid_bytes)
 
         item = {
