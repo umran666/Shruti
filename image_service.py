@@ -317,6 +317,16 @@ class ImageService:
         private_url = f"/api/image/view/{image_id}?token={capability_token}"
         return image_id, private_url
 
+    def _token_for_private_image(self, image_id: str, private_url: str) -> str:
+        """Resolve capability token for a saved private image without breaking 2-tuple helper callers."""
+        with self._cache_lock:
+            meta = self._image_registry.get(image_id)
+            if meta and meta.get("token"):
+                return str(meta["token"])
+        parsed_query = urllib.parse.parse_qs(urllib.parse.urlsplit(private_url).query)
+        tokens = parsed_query.get("token")
+        return str(tokens[0]) if tokens else ""
+
     def _generate_hf(self, prompt: str, negative_prompt: str, session_id: str) -> dict[str, Any]:
         """Query Hugging Face Inference API with model and token."""
         url = f"https://api-inference.huggingface.co/models/{self.config.model_id}"
@@ -352,6 +362,7 @@ class ImageService:
                 return {
                     "image_id": img_id,
                     "url": priv_url,
+                    "token": self._token_for_private_image(img_id, priv_url),
                     "provider": "hf_inference",
                     "model": self.config.model_id,
                 }
@@ -362,7 +373,13 @@ class ImageService:
                     b64 = img_data.split(",", 1)[1]
                     raw_bytes = base64.b64decode(b64)
                     img_id, priv_url = self._save_private_image_bytes(raw_bytes, session_id, suffix=".webp")
-                    return {"image_id": img_id, "url": priv_url, "provider": "hf_inference", "model": self.config.model_id}
+                    return {
+                        "image_id": img_id,
+                        "url": priv_url,
+                        "token": self._token_for_private_image(img_id, priv_url),
+                        "provider": "hf_inference",
+                        "model": self.config.model_id,
+                    }
                 return {"url": img_data, "provider": "hf_inference", "model": self.config.model_id}
 
             raise ValueError(f"Unexpected response from HF Inference: {content_type}")
@@ -402,6 +419,7 @@ class ImageService:
                     return {
                         "image_id": img_id,
                         "url": priv_url,
+                        "token": self._token_for_private_image(img_id, priv_url),
                         "provider": "custom_api",
                         "model": self.config.model_id,
                     }

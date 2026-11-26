@@ -89,6 +89,7 @@ class TestOnDemandImageGeneration(unittest.TestCase):
                 self.assertIn("mentioned photos or selfies ambiguously", system)
                 self.assertIn("Do not send any photo tag", system)
                 self.assertIn("asking for clarification", system)
+                self.assertIn("NEVER claim you just took, snapped, or sent a photo.", system)
 
         self.assertEqual(self.service.call_count, 0)
 

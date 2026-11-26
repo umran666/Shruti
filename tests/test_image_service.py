@@ -1,7 +1,10 @@
 """Unit tests for the modular image generation service."""
 
+import base64
+import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -9,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import image_service
 from image_service import (
     DEFAULT_TIMEOUT,
     IMAGE_MODEL_ID,
@@ -214,6 +218,74 @@ class TestImageService(unittest.TestCase):
         self.assertEqual(service.call_count, n_threads)
         self.assertEqual(len(observed_lock_states), n_threads)
         self.assertTrue(all(observed_lock_states), f"call_count incremented without _cache_lock held: {observed_lock_states}")
+
+    def test_save_private_image_bytes_and_hf_custom_emit_token(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            priv_dir = Path(tmpdir)
+            with patch.object(image_service, "PRIVATE_GENERATED_DIR", priv_dir):
+                # 1. Preserve 2-tuple return compatibility on _save_private_image_bytes
+                svc = ImageService(ImageConfig(provider="custom", fallback_enabled=False))
+                img_id, priv_url = svc._save_private_image_bytes(b"WEBP_BYTES", "sess_compat", suffix=".webp")
+                self.assertTrue(img_id)
+                self.assertIn(f"/api/image/view/{img_id}?token=", priv_url)
+                tok = svc._image_registry[img_id]["token"]
+                path, status = svc.get_authorized_image(img_id, tok)
+                self.assertEqual(status, "ok")
+                self.assertIsNotNone(path)
+
+                # 2. _generate_hf binary response includes top-level token
+                hf_svc = ImageService(
+                    ImageConfig(
+                        provider="flux_klein",
+                        api_key="hf_key",
+                        model_id="black-forest-labs/FLUX.1-schnell",
+                        fallback_enabled=False,
+                    )
+                )
+                mock_bin = MagicMock()
+                mock_bin.headers = {"Content-Type": "image/webp"}
+                mock_bin.read.return_value = b"RIFF\x00\x00\x00\x00WEBP_BIN"
+                mock_bin.__enter__.return_value = mock_bin
+                with patch("urllib.request.urlopen", return_value=mock_bin):
+                    res_bin = hf_svc.generate("cafe window", request_id="hf_bin", session_id="s_hf")
+                self.assertIn("token", res_bin)
+                self.assertTrue(res_bin["token"])
+                self.assertIn(f"token={res_bin['token']}", res_bin["url"])
+                _, st_bin = hf_svc.get_authorized_image(res_bin["image_id"], res_bin["token"])
+                self.assertEqual(st_bin, "ok")
+
+                # 3. _generate_hf JSON data-URI response includes top-level token
+                mock_b64 = MagicMock()
+                mock_b64.headers = {"Content-Type": "application/json"}
+                b64_payload = base64.b64encode(b"WEBP_B64_DATA").decode("ascii")
+                mock_b64.read.return_value = json.dumps({"image": f"data:image/webp;base64,{b64_payload}"}).encode("utf-8")
+                mock_b64.__enter__.return_value = mock_b64
+                with patch("urllib.request.urlopen", return_value=mock_b64):
+                    res_b64 = hf_svc.generate("evening park", request_id="hf_b64", session_id="s_hf")
+                self.assertIn("token", res_b64)
+                self.assertTrue(res_b64["token"])
+                _, st_b64 = hf_svc.get_authorized_image(res_b64["image_id"], res_b64["token"])
+                self.assertEqual(st_b64, "ok")
+
+                # 4. _generate_custom b64_json response includes top-level token
+                custom_svc = ImageService(
+                    ImageConfig(
+                        provider="custom",
+                        api_url="https://custom-api.example.com/v1/images",
+                        api_key="ck",
+                        model_id="cm",
+                        fallback_enabled=False,
+                    )
+                )
+                mock_custom = MagicMock()
+                mock_custom.read.return_value = json.dumps({"data": [{"b64_json": b64_payload}]}).encode("utf-8")
+                mock_custom.__enter__.return_value = mock_custom
+                with patch("urllib.request.urlopen", return_value=mock_custom):
+                    res_custom = custom_svc.generate("rainy terrace", request_id="cust_b64", session_id="s_c")
+                self.assertIn("token", res_custom)
+                self.assertTrue(res_custom["token"])
+                _, st_cust = custom_svc.get_authorized_image(res_custom["image_id"], res_custom["token"])
+                self.assertEqual(st_cust, "ok")
 
 
 if __name__ == "__main__":

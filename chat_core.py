@@ -722,7 +722,8 @@ def validate_conversation(message: str, user_name: str, history: list) -> list[d
         photo_guidance = (
             " The user mentioned photos or selfies ambiguously without an explicit request. Do not send any photo tag. "
             "Respond warmly asking for clarification if they want you to generate a selfie for them. "
-            "Do NOT claim you cannot take photos."
+            "Do NOT claim you cannot take photos. "
+            "NEVER claim you just took, snapped, or sent a photo."
         )
     else:
         photo_guidance = ""

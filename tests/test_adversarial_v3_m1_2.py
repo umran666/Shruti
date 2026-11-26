@@ -293,7 +293,7 @@ class TestCapabilityTokenAuthorization(unittest.TestCase):
         """Authorized request with exact capability token returns 200 OK and private Cache-Control."""
         resp = self.client.get(f"/api/image/view/{self.image_id}?token={self.valid_token}")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.headers.get("Cache-Control"), "private, no-cache")
+        self.assertEqual(resp.headers.get("Cache-Control"), "private, no-store")
         self.assertEqual(resp.headers.get("content-type"), "image/webp")
         self.assertGreater(len(resp.content), 0)
 

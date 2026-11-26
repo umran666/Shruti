@@ -1061,6 +1061,164 @@ class ServerTests(unittest.TestCase):
 
         asyncio.run(_exercise_gradio_rate_limit())
 
+    def test_get_header_custom_dict_items_and_get_objects(self):
+        from types import SimpleNamespace
+
+        from server import _get_header
+
+        class _FakeReq:
+            def __init__(self, headers):
+                self.headers = headers
+
+        class _CustomDictAndItemsHeaders:
+            def __init__(self, data: dict[str, str]):
+                self._data = data
+
+            def items(self):
+                return self._data.items()
+
+        class _CustomDictAndGetHeaders:
+            def __init__(self, data: dict[str, str]):
+                self._data = data
+
+            def get(self, key: str, default=None):
+                return self._data.get(key, default)
+
+        items_req = _FakeReq(_CustomDictAndItemsHeaders({"Authorization": "Bearer tok123", "X-Forwarded-For": "4.5.6.7"}))
+        self.assertEqual(_get_header(items_req, "authorization"), "Bearer tok123")
+        self.assertEqual(_get_header(items_req, "x-forwarded-for"), "4.5.6.7")
+
+        get_req = _FakeReq(_CustomDictAndGetHeaders({"authorization": "Bearer tok456"}))
+        self.assertEqual(_get_header(get_req, "Authorization"), "Bearer tok456")
+
+        ns_req = _FakeReq(SimpleNamespace(Authorization="Bearer tok789"))
+        self.assertEqual(_get_header(ns_req, "authorization"), "Bearer tok789")
+
+    def test_view_authorized_image_bearer_auth_and_deprecated_query_headers(self):
+        secret_tok = "valid_secret_token_b1_987"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            priv_dir = Path(tmpdir)
+            dummy_file = priv_dir / "view_test_photo.webp"
+            dummy_file.write_bytes(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 32)
+
+            class _MockViewImageService:
+                status = {"provider": "mock", "available": True}
+
+                def generate(self, scene="", user_name="", request_id="", **kwargs):
+                    return {
+                        "image_id": request_id or "view_test_photo",
+                        "url": f"/api/image/view/{request_id or 'view_test_photo'}?token={secret_tok}",
+                        "token": secret_tok,
+                        "caption": "ok",
+                    }
+
+                def get_authorized_image(self, image_id, token):
+                    if image_id == "view_test_photo.webp" and token == secret_tok:
+                        return dummy_file, "ok"
+                    if image_id == "expired_photo.webp" and token == secret_tok:
+                        return None, "expired"
+                    return None, "unauthorized"
+
+            app = create_app(image_service=_MockViewImageService())
+            with TestClient(app) as client:
+                # 1. Valid Bearer auth returns 200, no Deprecation header, no-referrer, private no-store
+                ok_bearer = client.get(
+                    "/api/image/view/view_test_photo.webp",
+                    headers={"Authorization": f"Bearer {secret_tok}"},
+                )
+                self.assertEqual(ok_bearer.status_code, 200)
+                self.assertEqual(ok_bearer.headers.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(ok_bearer.headers.get("Cache-Control"), "private, no-store")
+                self.assertIsNone(ok_bearer.headers.get("Deprecation"))
+                self.assertEqual(app.state.view_auth_counts, {"bearer": 1, "query_deprecated": 0})
+
+                # 2. Invalid Bearer takes priority and does NOT downgrade to valid ?token=
+                bad_bearer_with_query = client.get(
+                    f"/api/image/view/view_test_photo.webp?token={secret_tok}",
+                    headers={"Authorization": "Bearer wrong_token"},
+                )
+                self.assertEqual(bad_bearer_with_query.status_code, 403)
+                self.assertEqual(bad_bearer_with_query.headers.get("Referrer-Policy"), "no-referrer")
+
+                # 3. Empty Bearer without ?token= returns 403 cleanly
+                empty_bearer = client.get(
+                    "/api/image/view/view_test_photo.webp",
+                    headers={"Authorization": "Bearer "},
+                )
+                self.assertEqual(empty_bearer.status_code, 403)
+                self.assertEqual(empty_bearer.headers.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(app.state.view_auth_counts, {"bearer": 1, "query_deprecated": 0})
+
+                # 4. Deprecated ?token= works with Deprecation: true, Referrer-Policy, safe log, and counter
+                with self.assertLogs("server", level="INFO") as cm:
+                    ok_query = client.get(f"/api/image/view/view_test_photo.webp?token={secret_tok}")
+                self.assertEqual(ok_query.status_code, 200)
+                self.assertEqual(ok_query.headers.get("Deprecation"), "true")
+                self.assertEqual(ok_query.headers.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(ok_query.headers.get("Cache-Control"), "private, no-store")
+                self.assertEqual(app.state.view_auth_counts, {"bearer": 1, "query_deprecated": 1})
+                joined_logs = "\n".join(cm.output)
+                self.assertIn("Deprecated query token auth used on /api/image/view/view_test_photo.webp", joined_logs)
+                self.assertNotIn(secret_tok, joined_logs)
+
+                # 5. Deprecated ?session= and non-Bearer Authorization fallback
+                ok_session = client.get(f"/api/image/view/view_test_photo.webp?session={secret_tok}")
+                self.assertEqual(ok_session.status_code, 200)
+                self.assertEqual(ok_session.headers.get("Deprecation"), "true")
+                self.assertEqual(ok_session.headers.get("Referrer-Policy"), "no-referrer")
+
+                ok_non_bearer = client.get(
+                    f"/api/image/view/view_test_photo.webp?token={secret_tok}",
+                    headers={"Authorization": "Basic dXNlcjpwYXNz"},
+                )
+                self.assertEqual(ok_non_bearer.status_code, 200)
+                self.assertEqual(ok_non_bearer.headers.get("Deprecation"), "true")
+                self.assertEqual(app.state.view_auth_counts, {"bearer": 1, "query_deprecated": 3})
+
+                # 6. Expired 404 includes Referrer-Policy: no-referrer
+                expired_resp = client.get(
+                    "/api/image/view/expired_photo.webp",
+                    headers={"Authorization": f"Bearer {secret_tok}"},
+                )
+                self.assertEqual(expired_resp.status_code, 404)
+                self.assertEqual(expired_resp.headers.get("Referrer-Policy"), "no-referrer")
+
+                # 7. Homepage and JSON image endpoints emit Referrer-Policy: no-referrer
+                home_resp = client.get("/")
+                self.assertEqual(home_resp.status_code, 200)
+                self.assertEqual(home_resp.headers.get("Referrer-Policy"), "no-referrer")
+
+                cfg_resp = client.get("/api/image/config")
+                self.assertEqual(cfg_resp.status_code, 200)
+                self.assertEqual(cfg_resp.headers.get("Referrer-Policy"), "no-referrer")
+
+                intent_resp = client.post("/api/image/intent", json={"message": "hello", "history": []})
+                self.assertEqual(intent_resp.status_code, 200)
+                self.assertEqual(intent_resp.headers.get("Referrer-Policy"), "no-referrer")
+
+                img_resp = client.post(
+                    "/api/image",
+                    json={"scene": "coffee", "session_id": "s_hdr", "request_id": "req_hdr"},
+                )
+                self.assertEqual(img_resp.status_code, 200)
+                self.assertEqual(img_resp.headers.get("Referrer-Policy"), "no-referrer")
+                cancel_tok = img_resp.json()["cancel_token"]
+
+                st_resp = client.get("/api/image/status/req_hdr")
+                self.assertEqual(st_resp.status_code, 200)
+                self.assertEqual(st_resp.headers.get("Referrer-Policy"), "no-referrer")
+
+                cancel_bad = client.post("/api/image/cancel/req_hdr")
+                self.assertEqual(cancel_bad.status_code, 403)
+                self.assertEqual(cancel_bad.headers.get("Referrer-Policy"), "no-referrer")
+
+                cancel_done = client.post(
+                    "/api/image/cancel/req_hdr",
+                    headers={"X-Cancel-Token": cancel_tok},
+                )
+                self.assertEqual(cancel_done.status_code, 409)
+                self.assertEqual(cancel_done.headers.get("Referrer-Policy"), "no-referrer")
+
 
 if __name__ == "__main__":
     unittest.main()

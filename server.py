@@ -315,7 +315,11 @@ def _get_header(request: Any, name: str) -> str:
     target = name.lower()
     if isinstance(headers, Mapping):
         pairs = headers.items()
-    elif hasattr(headers, "__dict__"):
+    elif (
+        type(headers).__name__ == "Obj"
+        and getattr(type(headers), "__module__", "").startswith("gradio.")
+        and hasattr(headers, "__dict__")
+    ):
         pairs = vars(headers).items()
     else:
         items_fn = getattr(headers, "items", None)
@@ -327,7 +331,11 @@ def _get_header(request: Any, name: str) -> str:
                 val = get_fn(name) or get_fn(target)
                 if val is not None:
                     return str(val)
-            return ""
+                return ""
+            if hasattr(headers, "__dict__"):
+                pairs = vars(headers).items()
+            else:
+                return ""
     values = [str(v) for k, v in pairs if str(k).lower() == target and v is not None]
     if values:
         return ", ".join(values)
@@ -474,6 +482,8 @@ class SharedGPUScheduler:
         self.image_backend = image_backend
         self._jobs: dict[str, dict[str, Any]] = {}
         self._jobs_lock = asyncio.Lock()
+        self._cancel_path_refs: dict[Path, int] = {}
+        self._cancel_ref_lock = threading.Lock()
 
     async def register_job(self, request: CanonicalPhotoRequest) -> dict[str, Any]:
         """Register a new photo job in QUEUED state with an associated cancellation event and token."""
@@ -518,6 +528,9 @@ class SharedGPUScheduler:
                     if evict_key is None:
                         break
                     self._jobs.pop(evict_key, None)
+        if cancel_path is not None:
+            with self._cancel_ref_lock:
+                self._cancel_path_refs[cancel_path] = self._cancel_path_refs.get(cancel_path, 0) + 1
         return record
 
     async def get_job_status(self, job_id_or_request_id: str) -> dict[str, Any] | None:
@@ -629,12 +642,25 @@ class SharedGPUScheduler:
         record = await self.register_job(request)
         cancel_event = record["cancel_event"]
         cancel_path = record.get("cancel_path")
+        cleaned = False
 
         def _cleanup_cancel_flag() -> None:
-            current = self._jobs.get(record["job_id"])
-            if current is not None and current is not record and current.get("cancel_path") == cancel_path:
+            nonlocal cleaned
+            if cleaned:
                 return
-            _clear_cancel_flag(cancel_path)
+            cleaned = True
+            if cancel_path is None:
+                return
+            should_unlink = False
+            with self._cancel_ref_lock:
+                remaining = self._cancel_path_refs.get(cancel_path, 0) - 1
+                if remaining <= 0:
+                    self._cancel_path_refs.pop(cancel_path, None)
+                    should_unlink = True
+                else:
+                    self._cancel_path_refs[cancel_path] = remaining
+            if should_unlink:
+                _clear_cancel_flag(cancel_path)
 
         def _mark_cancelled() -> dict[str, Any]:
             record["state"] = ImageJobState.CANCELLED
@@ -760,6 +786,10 @@ def create_app(
     ip_rate_limits: dict[str, list[float]] = {}
     rate_lock = asyncio.Lock()
     app.state.rate_limit_maps = (session_rate_limits, ip_rate_limits)
+    app.state.view_auth_counts = {"bearer": 0, "query_deprecated": 0}
+    view_auth_lock = threading.Lock()
+    no_referrer_headers = {"Referrer-Policy": "no-referrer"}
+    no_store_headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
     scheduler = SharedGPUScheduler(image_backend=image_backend, gpu_lock=gpu_gate)
 
     def _dispatch_image(
@@ -821,21 +851,28 @@ def create_app(
             "scene": res.scene,
             "is_followup": res.is_followup,
             "is_selfie": res.is_selfie,
-        }, headers={"Cache-Control": "no-store"})
+        }, headers=no_store_headers)
 
     @app.get("/api/image/status/{job_id}")
     async def get_image_status(job_id: str, session_id: str = "default"):
         status_info = await scheduler.get_job_status(job_id)
         if status_info is not None:
-            return JSONResponse(status_info, headers={"Cache-Control": "no-store"})
+            return JSONResponse(status_info, headers=no_store_headers)
         if hasattr(image_backend, "get_request_status"):
             st = image_backend.get_request_status(job_id, session_id)
-            return JSONResponse(st, headers={"Cache-Control": "no-store"})
-        return JSONResponse({"status": "NOT_FOUND"}, headers={"Cache-Control": "no-store"})
+            return JSONResponse(st, headers=no_store_headers)
+        return JSONResponse({"status": "NOT_FOUND"}, headers=no_store_headers)
 
     @app.post("/api/image/cancel/{job_id}")
     async def cancel_image(job_id: str, request: Request, cancel_token: str = ""):
-        _validate_request_origin(request)
+        try:
+            _validate_request_origin(request)
+        except HTTPException as err:
+            raise HTTPException(
+                err.status_code,
+                err.detail,
+                headers={**(err.headers or {}), **no_referrer_headers},
+            ) from None
         header_token = _get_header(request, "x-cancel-token").strip()
         query_token = (cancel_token or "").strip()
         body_token = ""
@@ -852,26 +889,34 @@ def create_app(
                         body_token = raw_tok.strip()
         provided_token = header_token or query_token or body_token
         if not provided_token:
-            raise HTTPException(403, "Missing or invalid cancel token.")
+            raise HTTPException(403, "Missing or invalid cancel token.", headers=no_referrer_headers)
         cancel_info = await scheduler.cancel_job(job_id, cancel_token=provided_token)
         status_val = cancel_info.get("status")
         if status_val in ("UNAUTHORIZED", "NOT_FOUND"):
-            raise HTTPException(403, "Missing or invalid cancel token.")
+            raise HTTPException(403, "Missing or invalid cancel token.", headers=no_referrer_headers)
         if status_val in (ImageJobState.COMPLETED.value, ImageJobState.FAILED.value):
-            return JSONResponse(cancel_info, status_code=409, headers={"Cache-Control": "no-store"})
+            return JSONResponse(cancel_info, status_code=409, headers=no_store_headers)
         if status_val != ImageJobState.CANCELLED.value:
-            raise HTTPException(403, "Missing or invalid cancel token.")
-        return JSONResponse(cancel_info, headers={"Cache-Control": "no-store"})
+            raise HTTPException(403, "Missing or invalid cancel token.", headers=no_referrer_headers)
+        return JSONResponse(cancel_info, headers=no_store_headers)
 
     @app.get("/api/image/config")
     def image_config():
-        return JSONResponse(image_backend.status, headers={"Cache-Control": "no-store"})
+        return JSONResponse(image_backend.status, headers=no_store_headers)
 
     @app.get("/api/image/view/{image_id}")
-    def view_authorized_image(image_id: str, token: str = "", session: str = ""):
+    def view_authorized_image(image_id: str, request: Request, token: str = "", session: str = ""):
         """Authorized private image access: strictly enforces capability-token validation."""
         clean_id = Path(image_id).name
-        clean_token = token.strip() or session.strip()
+        auth_header = _get_header(request, "authorization").strip()
+        auth_parts = auth_header.split(None, 1) if auth_header else []
+        used_deprecated_query = False
+        if auth_parts and auth_parts[0].lower() == "bearer":
+            clean_token = auth_parts[1].strip() if len(auth_parts) > 1 else ""
+        else:
+            clean_token = token.strip() or session.strip()
+            used_deprecated_query = bool(clean_token)
+
         if hasattr(image_backend, "get_authorized_image"):
             result = image_backend.get_authorized_image(clean_id, clean_token)
             # Support both (path, status) tuple and raw Path for backward compatibility
@@ -881,14 +926,32 @@ def create_app(
                 path, status = result, ("ok" if result is not None else "unauthorized")
 
             if status == "ok" and path is not None and path.is_file():
+                resp_headers = {
+                    "Cache-Control": "private, no-store",
+                    **no_referrer_headers,
+                }
+                if used_deprecated_query:
+                    resp_headers["Deprecation"] = "true"
+                    LOGGER.info("Deprecated query token auth used on /api/image/view/%s", clean_id)
+                with view_auth_lock:
+                    auth_mode = "query_deprecated" if used_deprecated_query else "bearer"
+                    app.state.view_auth_counts[auth_mode] += 1
                 return FileResponse(
                     path,
                     media_type="image/webp" if path.suffix == ".webp" else "image/jpeg",
-                    headers={"Cache-Control": "private, no-cache"},
+                    headers=resp_headers,
                 )
             if status == "expired":
-                raise HTTPException(404, "This generated image has expired or was removed by container cleanup.")
-        raise HTTPException(403, "Access to this generated photo requires a valid capability token.")
+                raise HTTPException(
+                    404,
+                    "This generated image has expired or was removed by container cleanup.",
+                    headers=no_referrer_headers,
+                )
+        raise HTTPException(
+            403,
+            "Access to this generated photo requires a valid capability token.",
+            headers=no_referrer_headers,
+        )
 
     @app.api(name="chat", concurrency_limit=1, concurrency_id="gpu_execution", stream_every=0.1)
     # Gradio uses the annotation as the wire output type even for generator endpoints.
@@ -1041,15 +1104,23 @@ def create_app(
 
     @app.post("/api/image")
     async def generate_image(body: ImageRequest, request: Request):
-        _validate_request_origin(request)
         try:
+            _validate_request_origin(request)
             result = await _run_image_request(body, request=request)
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
-        except HTTPException:
-            raise
+            return JSONResponse(result, headers=no_store_headers)
+        except HTTPException as err:
+            raise HTTPException(
+                err.status_code,
+                err.detail,
+                headers={**(err.headers or {}), **no_referrer_headers},
+            ) from None
         except Exception as err:
             LOGGER.exception("Image generation failed: %s", err)
-            raise HTTPException(503, f"Image generation is temporarily unavailable: {err}") from None
+            raise HTTPException(
+                503,
+                f"Image generation is temporarily unavailable: {err}",
+                headers=no_referrer_headers,
+            ) from None
 
     @app.get("/api/visitors")
     def visitor_total():
@@ -1070,7 +1141,11 @@ def create_app(
     def homepage():
         return FileResponse(
             ROOT / "static" / "index.html",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"},
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                **no_referrer_headers,
+            },
         )
 
     @app.get("/health")

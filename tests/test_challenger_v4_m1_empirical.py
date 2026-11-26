@@ -1039,5 +1039,140 @@ class TestMilestone1EmpiricalChallenges(unittest.TestCase):
                     pass
 
 
+    def test_double_cancel_queued_retry_preserves_cancel_flag_for_inflight_worker_without_orphan(self):
+        """Cancelling a queued retry before attempt 1 exits must preserve .cancel_<sha256> until attempt 1 finishes, then clean up."""
+        from image_backend import GenerationCancelled
+        from server import _cancel_flag_path, _FileCancelToken
+
+        def _make_dispatch(attempt1_entered, allow_attempt1_poll, attempts):
+            def dispatch_fn(scene="", user_name="", request_id="", session_id="", cancel_token=None, **kwargs):
+                disk_only_token = _FileCancelToken(cancel_path=_cancel_flag_path(session_id, request_id))
+                if scene == "attempt1":
+                    attempt1_entered.set()
+                    allow_attempt1_poll.wait(timeout=3.0)
+                    saw_cancel_file = disk_only_token.is_set()
+                    attempts.append(("attempt1", saw_cancel_file))
+                    if saw_cancel_file:
+                        raise GenerationCancelled("Diffusion generation cancelled")
+                    return {"image_id": request_id, "status": "COMPLETED"}
+                attempts.append(("attempt2", disk_only_token.is_set()))
+                return {"image_id": request_id, "status": "COMPLETED"}
+
+            return dispatch_fn
+
+        async def run_forward_and_reverse_orders():
+            # Order 1: Attempt 2 cancelled and completes cleanup BEFORE Attempt 1 exits
+            scheduler = SharedGPUScheduler()
+            attempt1_entered = threading.Event()
+            allow_attempt1_poll = threading.Event()
+            attempts: list[tuple[str, bool]] = []
+            dispatch_fn = _make_dispatch(attempt1_entered, allow_attempt1_poll, attempts)
+
+            sess_id = f"sess_dbl_{uuid.uuid4().hex[:6]}"
+            req_id = f"req_dbl_{uuid.uuid4().hex[:6]}"
+            flag_path = _cancel_flag_path(sess_id, req_id)
+            self.assertIsNotNone(flag_path)
+            flag_path.unlink(missing_ok=True)
+
+            try:
+                req1 = CanonicalPhotoRequest(
+                    request_id=req_id,
+                    session_id=sess_id,
+                    original_user_instruction="attempt1",
+                )
+                await scheduler.schedule_image_generation(req1, dispatch_fn, wait=False)
+                task1 = scheduler._jobs[req_id]["task"]
+                while not attempt1_entered.is_set():
+                    await asyncio.sleep(0.005)
+
+                # Cancel Attempt 1 while it holds _gpu_lock
+                c1 = await scheduler.cancel_job(req_id)
+                self.assertEqual(c1["status"], ImageJobState.CANCELLED.value)
+                await asyncio.sleep(0.02)
+                self.assertTrue(scheduler._gpu_lock.locked())
+                self.assertTrue(flag_path.is_file())
+
+                # Enqueue Attempt 2 with same (session_id, request_id), then cancel Attempt 2 while queued
+                req2 = CanonicalPhotoRequest(
+                    request_id=req_id,
+                    session_id=sess_id,
+                    original_user_instruction="attempt2",
+                )
+                await scheduler.schedule_image_generation(req2, dispatch_fn, wait=False)
+                task2 = scheduler._jobs[req_id]["task"]
+                await asyncio.sleep(0.01)
+                c2 = await scheduler.cancel_job(req_id)
+                self.assertEqual(c2["status"], ImageJobState.CANCELLED.value)
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await task2
+
+                self.assertTrue(
+                    flag_path.is_file(),
+                    "Cancelling queued Attempt 2 prematurely unlinked .cancel_<sha256> while Attempt 1 still held _gpu_lock!",
+                )
+
+                # Now let Attempt 1 poll disk flag and exit
+                allow_attempt1_poll.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task1
+
+                self.assertEqual(attempts, [("attempt1", True)])
+                self.assertFalse(flag_path.exists(), "Orphan .cancel_<sha256> remained after final worker exited!")
+                self.assertEqual(scheduler._cancel_path_refs, {})
+            finally:
+                allow_attempt1_poll.set()
+                flag_path.unlink(missing_ok=True)
+
+            # Order 2 (reverse): Attempt 1 exits FIRST while Attempt 2 is cancelled afterwards / cleans up last
+            scheduler2 = SharedGPUScheduler()
+            a1_entered = threading.Event()
+            a1_allow = threading.Event()
+            attempts2: list[tuple[str, bool]] = []
+            dispatch_fn2 = _make_dispatch(a1_entered, a1_allow, attempts2)
+
+            sess2 = f"sess_rev_{uuid.uuid4().hex[:6]}"
+            req2_id = f"req_rev_{uuid.uuid4().hex[:6]}"
+            flag2 = _cancel_flag_path(sess2, req2_id)
+            flag2.unlink(missing_ok=True)
+
+            try:
+                await scheduler2.schedule_image_generation(
+                    CanonicalPhotoRequest(request_id=req2_id, session_id=sess2, original_user_instruction="attempt1"),
+                    dispatch_fn2,
+                    wait=False,
+                )
+                t1 = scheduler2._jobs[req2_id]["task"]
+                while not a1_entered.is_set():
+                    await asyncio.sleep(0.005)
+                await scheduler2.cancel_job(req2_id)
+                await asyncio.sleep(0.02)
+
+                await scheduler2.schedule_image_generation(
+                    CanonicalPhotoRequest(request_id=req2_id, session_id=sess2, original_user_instruction="attempt2"),
+                    dispatch_fn2,
+                    wait=False,
+                )
+                t2 = scheduler2._jobs[req2_id]["task"]
+                await asyncio.sleep(0.01)
+
+                # Cancel Attempt 2, then IMMEDIATELY unblock Attempt 1 so Attempt 1 cleans up before awaiting t2
+                await scheduler2.cancel_job(req2_id)
+                a1_allow.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t1
+                with self.assertRaises(asyncio.CancelledError):
+                    await t2
+
+                self.assertEqual(attempts2, [("attempt1", True)])
+                self.assertFalse(flag2.exists(), "Reverse completion order left orphan .cancel_<sha256>!")
+                self.assertEqual(scheduler2._cancel_path_refs, {})
+            finally:
+                a1_allow.set()
+                flag2.unlink(missing_ok=True)
+
+        asyncio.run(run_forward_and_reverse_orders())
+
+
 if __name__ == "__main__":
     unittest.main()
