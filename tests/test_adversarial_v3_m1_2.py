@@ -27,13 +27,17 @@ class TestZeroGPUImportOrder(unittest.TestCase):
     def _extract_first_import(self, file_path: Path) -> tuple[str, int]:
         """Extract the module name and line number of the first import in an AST."""
         tree = ast.parse(file_path.read_text(encoding="utf-8"))
+        imports: list[tuple[int, int, str]] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    return alias.name, node.lineno
+                for idx, alias in enumerate(node.names):
+                    imports.append((node.lineno, node.col_offset + idx, alias.name))
             elif isinstance(node, ast.ImportFrom):
-                return node.module or "", node.lineno
-        return "", -1
+                imports.append((node.lineno, node.col_offset, node.module or ""))
+        if not imports:
+            return "", -1
+        lineno, _, mod_name = min(imports)
+        return mod_name, lineno
 
     def _check_no_heavy_imports_before_spaces(self, file_path: Path):
         """Verify that no torch, transformers, diffusers, or backend imports precede spaces."""

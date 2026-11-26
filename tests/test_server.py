@@ -516,14 +516,20 @@ class ServerTests(unittest.TestCase):
             "req_c2": threading.Event(),
             "req_c3": threading.Event(),
         }
-        entered = threading.Event()
+        entered = {
+            "req_hold_1": threading.Event(),
+            "req_c2": threading.Event(),
+            "req_c3": threading.Event(),
+        }
 
         class ControllableImageService:
             status = {"provider": "moss"}
 
             def generate(self, scene="", user_name="", request_id="", **kwargs):
                 if scene == "hold":
-                    entered.set()
+                    ev = entered.get(request_id)
+                    if ev is not None:
+                        ev.set()
                     gates.get(request_id, gates["req_hold_1"]).wait(timeout=2.0)
                 return {
                     "image_id": request_id or "img_ok",
@@ -600,65 +606,76 @@ class ServerTests(unittest.TestCase):
             self.assertNotIn("cancel_token", st_completed.json())
 
             # Async queued job: test status non-leak, origin check on cancel, missing/wrong token 403, valid token 200
-            q_resp = client.post(
-                "/api/image",
-                headers={"X-Forwarded-For": "20.0.6.1"},
-                json={"scene": "hold", "session_id": "s_cancel", "request_id": "req_hold_1", "wait": False},
-            )
-            self.assertEqual(q_resp.status_code, 200)
-            q_data = q_resp.json()
-            cancel_tok = q_data.get("cancel_token")
-            self.assertTrue(cancel_tok)
+            try:
+                q_resp = client.post(
+                    "/api/image",
+                    headers={"X-Forwarded-For": "20.0.6.1"},
+                    json={"scene": "hold", "session_id": "s_cancel", "request_id": "req_hold_1", "wait": False},
+                )
+                self.assertEqual(q_resp.status_code, 200)
+                q_data = q_resp.json()
+                self.assertEqual(q_data["status"], "QUEUED")
+                cancel_tok = q_data.get("cancel_token")
+                self.assertTrue(cancel_tok)
 
-            st_queued = client.get("/api/image/status/req_hold_1")
-            self.assertEqual(st_queued.status_code, 200)
-            self.assertNotIn("cancel_token", st_queued.json())
+                self.assertTrue(entered["req_hold_1"].wait(timeout=2.0))
+                st_running = client.get("/api/image/status/req_hold_1")
+                self.assertEqual(st_running.status_code, 200)
+                self.assertEqual(st_running.json()["status"], "RUNNING")
+                self.assertNotIn("cancel_token", st_running.json())
 
-            # Cancel guards
-            self.assertEqual(
-                client.post(
-                    "/api/image/cancel/req_hold_1",
-                    headers={"Origin": "https://evil.example", "X-Cancel-Token": cancel_tok},
-                ).status_code,
-                403,
-            )
-            self.assertEqual(client.post("/api/image/cancel/req_hold_1").status_code, 403)
-            self.assertEqual(client.post("/api/image/cancel/req_hold_1?cancel_token=wrong_tok").status_code, 403)
-            self.assertEqual(
-                client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": "wrong_tok"}).status_code,
-                403,
-            )
-            self.assertEqual(
-                client.post("/api/image/cancel/req_hold_1", json={"cancel_token": "wrong_tok"}).status_code,
-                403,
-            )
+                # Cancel guards
+                self.assertEqual(
+                    client.post(
+                        "/api/image/cancel/req_hold_1",
+                        headers={"Origin": "https://evil.example", "X-Cancel-Token": cancel_tok},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(client.post("/api/image/cancel/req_hold_1").status_code, 403)
+                self.assertEqual(client.post("/api/image/cancel/req_hold_1?cancel_token=wrong_tok").status_code, 403)
+                self.assertEqual(
+                    client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": "wrong_tok"}).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.post("/api/image/cancel/req_hold_1", json={"cancel_token": "wrong_tok"}).status_code,
+                    403,
+                )
 
-            # Valid cancel via X-Cancel-Token
-            c_ok1 = client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": cancel_tok})
-            self.assertEqual(c_ok1.status_code, 200)
-            self.assertEqual(c_ok1.json()["status"], "CANCELLED")
-            gates["req_hold_1"].set()
+                # Valid cancel via X-Cancel-Token
+                c_ok1 = client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": cancel_tok})
+                self.assertEqual(c_ok1.status_code, 200)
+                self.assertEqual(c_ok1.json()["status"], "CANCELLED")
+                gates["req_hold_1"].set()
 
-            # Valid cancel via JSON body and query param
-            q2 = client.post(
-                "/api/image",
-                headers={"X-Forwarded-For": "20.0.6.2"},
-                json={"scene": "hold", "session_id": "s_c2", "request_id": "req_c2", "wait": False},
-            ).json()
-            c_ok2 = client.post("/api/image/cancel/req_c2", json={"cancel_token": q2["cancel_token"]})
-            self.assertEqual(c_ok2.status_code, 200)
-            self.assertEqual(c_ok2.json()["status"], "CANCELLED")
-            gates["req_c2"].set()
+                # Valid cancel via JSON body and query param
+                q2 = client.post(
+                    "/api/image",
+                    headers={"X-Forwarded-For": "20.0.6.2"},
+                    json={"scene": "hold", "session_id": "s_c2", "request_id": "req_c2", "wait": False},
+                ).json()
+                self.assertEqual(q2["status"], "QUEUED")
+                self.assertTrue(entered["req_c2"].wait(timeout=2.0))
+                c_ok2 = client.post("/api/image/cancel/req_c2", json={"cancel_token": q2["cancel_token"]})
+                self.assertEqual(c_ok2.status_code, 200)
+                self.assertEqual(c_ok2.json()["status"], "CANCELLED")
+                gates["req_c2"].set()
 
-            q3 = client.post(
-                "/api/image",
-                headers={"X-Forwarded-For": "20.0.6.3"},
-                json={"scene": "hold", "session_id": "s_c3", "request_id": "req_c3", "wait": False},
-            ).json()
-            c_ok3 = client.post(f"/api/image/cancel/req_c3?cancel_token={q3['cancel_token']}")
-            self.assertEqual(c_ok3.status_code, 200)
-            self.assertEqual(c_ok3.json()["status"], "CANCELLED")
-            gates["req_c3"].set()
+                q3 = client.post(
+                    "/api/image",
+                    headers={"X-Forwarded-For": "20.0.6.3"},
+                    json={"scene": "hold", "session_id": "s_c3", "request_id": "req_c3", "wait": False},
+                ).json()
+                self.assertEqual(q3["status"], "QUEUED")
+                self.assertTrue(entered["req_c3"].wait(timeout=2.0))
+                c_ok3 = client.post(f"/api/image/cancel/req_c3?cancel_token={q3['cancel_token']}")
+                self.assertEqual(c_ok3.status_code, 200)
+                self.assertEqual(c_ok3.json()["status"], "CANCELLED")
+                gates["req_c3"].set()
+            finally:
+                for gate in gates.values():
+                    gate.set()
 
     def test_cancel_file_isolated_by_session_id(self):
         import server

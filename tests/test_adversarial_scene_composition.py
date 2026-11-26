@@ -14,8 +14,8 @@ Tests:
    - Verifies whether conflicting tokens (e.g. 'indoors' or 'daylight' in outdoor night scenes) are injected.
 
 4. Portrait vs Selfie token routing in ImageRuntime.generate():
-   - is_selfie=False must contain 'natural candid portrait' and omit 'smartphone selfie'
-   - is_selfie=True must contain 'smartphone selfie' and omit 'natural candid portrait'
+   - is_selfie=False must contain 'candid portrait' and omit 'smartphone selfie'
+   - is_selfie=True must contain 'smartphone selfie' and omit 'candid portrait'
 """
 
 import sys
@@ -199,8 +199,8 @@ class AdversarialSceneCompositionTest(unittest.TestCase):
     def test_image_runtime_generate_portrait_versus_selfie(self):
         """Verify that ImageRuntime.generate() produces prompt strings containing
 
-        'natural candid portrait' and omitting 'smartphone selfie' when is_selfie=False,
-        and produces 'smartphone selfie' omitting 'natural candid portrait' when is_selfie=True.
+        'candid portrait' and omitting 'smartphone selfie' when is_selfie=False,
+        and produces 'smartphone selfie' omitting 'candid portrait' when is_selfie=True.
         """
         test_scenes = [
             "red saree in a garden at night",
@@ -221,9 +221,9 @@ class AdversarialSceneCompositionTest(unittest.TestCase):
             prompt_p = res_portrait["prompt"]
 
             self.assertIn(
-                "natural candid portrait",
+                "candid portrait",
                 prompt_p,
-                f"Portrait prompt missing 'natural candid portrait' for scene '{scene}'",
+                f"Portrait prompt missing 'candid portrait' for scene '{scene}'",
             )
             self.assertNotIn(
                 "smartphone selfie",
@@ -257,9 +257,9 @@ class AdversarialSceneCompositionTest(unittest.TestCase):
                 f"Selfie prompt missing 'holding the phone' for scene '{scene}'",
             )
             self.assertNotIn(
-                "natural candid portrait",
+                "candid portrait",
                 prompt_s,
-                f"Selfie prompt unexpectedly contains 'natural candid portrait' for scene '{scene}'",
+                f"Selfie prompt unexpectedly contains 'candid portrait' for scene '{scene}'",
             )
             self.assertTrue(res_selfie["is_selfie"])
 

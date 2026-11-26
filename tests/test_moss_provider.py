@@ -451,7 +451,7 @@ class TestMOSSSelectionAndEditPatch(unittest.TestCase):
         )
         self.assertTrue(prompt_undress.startswith("moss_xvstyle, a medium full-body photograph"))
         self.assertNotIn("waist-up framing", prompt_undress)
-        self.assertNotIn("natural candid portrait", prompt_undress)
+        self.assertNotIn("candid portrait", prompt_undress)
 
         # 3. SFW Free-Pose portrait -> Beauty + Realism + Turbo8
         plan_port = select_moss_loras("wearing a red saree in a garden", is_selfie=False, has_reference_image=True)

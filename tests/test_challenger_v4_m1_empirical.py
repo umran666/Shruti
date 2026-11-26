@@ -669,16 +669,43 @@ class TestMilestone1EmpiricalChallenges(unittest.TestCase):
     def test_scheduler_job_map_bounded_with_all_active_first_128(self):
         """Registering 600 active/terminal jobs always keeps scheduler._jobs bounded at <= 512."""
         async def run_eviction_checks():
-            # Scenario A: first 128 active, middle 200 terminal, remaining 272 active -> terminal jobs evicted
+            # Scenario A: first 128 active (QUEUED/RUNNING), middle 200 terminal
+            # (COMPLETED/FAILED/CANCELLED), remaining 272 active -> strictly terminal jobs evicted
             sched_mixed = SharedGPUScheduler()
+            expected_states: dict[str, ImageJobState] = {}
             for i in range(600):
+                req_id = f"mixed_{i}"
                 rec = await sched_mixed.register_job(
-                    CanonicalPhotoRequest(request_id=f"mixed_{i}", original_user_instruction="test")
+                    CanonicalPhotoRequest(request_id=req_id, original_user_instruction="test")
                 )
-                if 128 <= i < 328:
+                if i == 0:
+                    rec["state"] = ImageJobState.RUNNING
+                    rec["status"] = ImageJobState.RUNNING.value
+                elif 128 <= i < 200:
                     rec["state"] = ImageJobState.COMPLETED
                     rec["status"] = ImageJobState.COMPLETED.value
+                elif 200 <= i < 264:
+                    rec["state"] = ImageJobState.FAILED
+                    rec["status"] = ImageJobState.FAILED.value
+                elif 264 <= i < 328:
+                    rec["state"] = ImageJobState.CANCELLED
+                    rec["status"] = ImageJobState.CANCELLED.value
+                expected_states[req_id] = rec["state"]
+
             self.assertLessEqual(len(sched_mixed._jobs), 512)
+            self.assertEqual(len(sched_mixed._jobs), 400)
+            terminal_states = {
+                ImageJobState.COMPLETED,
+                ImageJobState.FAILED,
+                ImageJobState.CANCELLED,
+            }
+            active_states = {ImageJobState.QUEUED, ImageJobState.RUNNING}
+            evicted_keys = set(expected_states) - set(sched_mixed._jobs)
+            expected_evicted = {f"mixed_{i}" for i in range(128, 328)}
+            self.assertEqual(evicted_keys, expected_evicted)
+            self.assertTrue(all(expected_states[k] in terminal_states for k in evicted_keys))
+            self.assertTrue(all(rec["state"] in active_states for rec in sched_mixed._jobs.values()))
+            self.assertIn("mixed_0", sched_mixed._jobs)
             self.assertIn("mixed_599", sched_mixed._jobs)
 
             # Scenario B: all 600 jobs active (QUEUED) -> oldest evicted, <= 512 maintained, newest retained
@@ -688,6 +715,8 @@ class TestMilestone1EmpiricalChallenges(unittest.TestCase):
                     CanonicalPhotoRequest(request_id=f"active_{i}", original_user_instruction="test")
                 )
             self.assertLessEqual(len(sched_active._jobs), 512)
+            self.assertEqual(len(sched_active._jobs), 512)
+            self.assertNotIn("active_0", sched_active._jobs)
             self.assertIn("active_599", sched_active._jobs)
 
         asyncio.run(run_eviction_checks())

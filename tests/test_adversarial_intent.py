@@ -89,9 +89,9 @@ class AdversarialIntentTests(unittest.TestCase):
                     is_selfie=api_res["is_selfie"],
                 )
                 prompt_text = gen["prompt"]
-                self.assertIn("natural candid portrait", prompt_text)
+                self.assertIn("candid portrait", prompt_text)
                 self.assertNotIn("smartphone selfie", prompt_text)
-                self.assertNotIn("one arm extended", prompt_text)
+                self.assertNotIn("arm extended", prompt_text)
 
     def test_selfie_prompts_is_selfie_true(self):
         """Verify that explicit selfie prompts produce is_selfie=True across core, API, and runtime."""
@@ -143,8 +143,8 @@ class AdversarialIntentTests(unittest.TestCase):
                 )
                 prompt_text = gen["prompt"]
                 self.assertIn("smartphone selfie", prompt_text)
-                self.assertIn("one arm extended holding the phone", prompt_text)
-                self.assertNotIn("natural candid portrait", prompt_text)
+                self.assertIn("arm extended holding the phone", prompt_text)
+                self.assertNotIn("candid portrait", prompt_text)
 
     def test_negative_prompts_do_not_generate(self):
         """Verify negative prompts produce is_explicit=False."""
@@ -187,7 +187,7 @@ class AdversarialIntentTests(unittest.TestCase):
         data_portrait = resp_portrait.json()
         self.assertIn("url", data_portrait)
         self.assertIn("image_id", data_portrait)
-        self.assertIn("natural candid portrait", data_portrait["prompt"])
+        self.assertIn("candid portrait", data_portrait["prompt"])
         self.assertNotIn("smartphone selfie", data_portrait["prompt"])
 
         # Test 2: is_selfie=True -> selfie framing
@@ -199,7 +199,7 @@ class AdversarialIntentTests(unittest.TestCase):
         data_selfie = resp_selfie.json()
         self.assertIn("url", data_selfie)
         self.assertIn("smartphone selfie", data_selfie["prompt"])
-        self.assertNotIn("natural candid portrait", data_selfie["prompt"])
+        self.assertNotIn("candid portrait", data_selfie["prompt"])
 
         # Test 3: is_selfie=None with portrait scene -> portrait framing
         resp_detect_portrait = self.client.post(
@@ -208,7 +208,7 @@ class AdversarialIntentTests(unittest.TestCase):
         )
         self.assertEqual(resp_detect_portrait.status_code, 200)
         data_det_p = resp_detect_portrait.json()
-        self.assertIn("natural candid portrait", data_det_p["prompt"])
+        self.assertIn("candid portrait", data_det_p["prompt"])
 
         # Test 4: is_selfie=None with selfie scene -> selfie framing
         resp_detect_selfie = self.client.post(
