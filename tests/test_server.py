@@ -474,7 +474,11 @@ class ServerTests(unittest.TestCase):
             self.assertLessEqual(len(ip_map_cap), 4096)
 
     def test_origin_and_cancel_token_guards_and_status_does_not_leak_token(self):
-        gate = threading.Event()
+        gates = {
+            "req_hold_1": threading.Event(),
+            "req_c2": threading.Event(),
+            "req_c3": threading.Event(),
+        }
         entered = threading.Event()
 
         class ControllableImageService:
@@ -483,7 +487,7 @@ class ServerTests(unittest.TestCase):
             def generate(self, scene="", user_name="", request_id="", **kwargs):
                 if scene == "hold":
                     entered.set()
-                    gate.wait(timeout=2.0)
+                    gates.get(request_id, gates["req_hold_1"]).wait(timeout=2.0)
                 return {
                     "image_id": request_id or "img_ok",
                     "url": f"/api/image/view/{request_id or 'img_ok'}?token=cap_tok",
@@ -596,26 +600,28 @@ class ServerTests(unittest.TestCase):
             c_ok1 = client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": cancel_tok})
             self.assertEqual(c_ok1.status_code, 200)
             self.assertEqual(c_ok1.json()["status"], "CANCELLED")
-            gate.set()
+            gates["req_hold_1"].set()
 
             # Valid cancel via JSON body and query param
             q2 = client.post(
                 "/api/image",
                 headers={"X-Forwarded-For": "20.0.6.2"},
-                json={"scene": "a", "session_id": "s_c2", "request_id": "req_c2", "wait": False},
+                json={"scene": "hold", "session_id": "s_c2", "request_id": "req_c2", "wait": False},
             ).json()
             c_ok2 = client.post("/api/image/cancel/req_c2", json={"cancel_token": q2["cancel_token"]})
             self.assertEqual(c_ok2.status_code, 200)
             self.assertEqual(c_ok2.json()["status"], "CANCELLED")
+            gates["req_c2"].set()
 
             q3 = client.post(
                 "/api/image",
                 headers={"X-Forwarded-For": "20.0.6.3"},
-                json={"scene": "a", "session_id": "s_c3", "request_id": "req_c3", "wait": False},
+                json={"scene": "hold", "session_id": "s_c3", "request_id": "req_c3", "wait": False},
             ).json()
             c_ok3 = client.post(f"/api/image/cancel/req_c3?cancel_token={q3['cancel_token']}")
             self.assertEqual(c_ok3.status_code, 200)
             self.assertEqual(c_ok3.json()["status"], "CANCELLED")
+            gates["req_c3"].set()
 
     def test_cancel_file_isolated_by_session_id(self):
         import server
@@ -709,6 +715,165 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(runner_calls), 1)
         self.assertIsNotNone(runner_calls[0].get("cancel_token"))
         self.assertTrue(hasattr(runner_calls[0]["cancel_token"], "is_set"))
+
+    def test_mid_run_generation_cancelled_returns_200_cancelled_and_no_unretrieved_task_error(self):
+        import gc
+
+        import server
+        from image_backend import CanonicalPhotoRequest, GenerationCancelled
+        from server import SharedGPUScheduler, _cancel_flag_path
+
+        class _CancellingImageService:
+            status = {"provider": "moss"}
+
+            def generate(self, scene="", user_name="", request_id="", **kwargs):
+                raise GenerationCancelled("Diffusion generation cancelled")
+
+        app = create_app(image_service=_CancellingImageService())
+        img_fn, _ = app._deferred_apis[1]
+
+        with TestClient(app) as client:
+            with patch.object(server.LOGGER, "exception") as mock_log_exc:
+                rest_resp = client.post(
+                    "/api/image",
+                    headers={"X-Forwarded-For": "30.0.0.1"},
+                    json={"scene": "garden", "session_id": "s_gc", "request_id": "req_gc_rest"},
+                )
+            self.assertEqual(rest_resp.status_code, 200, rest_resp.text)
+            self.assertEqual(rest_resp.json()["status"], "CANCELLED")
+            self.assertEqual(rest_resp.json()["state"], "CANCELLED")
+            mock_log_exc.assert_not_called()
+
+            st_resp = client.get("/api/image/status/req_gc_rest")
+            self.assertEqual(st_resp.status_code, 200)
+            self.assertEqual(st_resp.json()["status"], "CANCELLED")
+            self.assertIsNotNone(st_resp.json()["completed_at"])
+
+        # Gradio api_generate_image must also return CANCELLED cleanly instead of gr.Error
+        gr_res = asyncio.run(
+            img_fn(
+                scene="garden",
+                user_name="Alex",
+                request_id="req_gc_gradio",
+                session_id="s_gc_gradio",
+            )
+        )
+        self.assertEqual(gr_res["status"], "CANCELLED")
+
+        # wait=False with mid-run GenerationCancelled AND file-only cancel flag trigger must not leak unretrieved exceptions
+        async def _check_wait_false_and_file_only_cancel():
+            loop = asyncio.get_running_loop()
+            loop_errors: list[dict] = []
+            prev_handler = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+            try:
+                scheduler = SharedGPUScheduler()
+
+                # Subcase 1: worker raises GenerationCancelled on wait=False without task.cancel()
+                def _raise_gc(**kwargs):
+                    raise GenerationCancelled("Diffusion generation cancelled")
+
+                req1 = CanonicalPhotoRequest(request_id="req_wf_gc", session_id="s_wf_1", original_user_instruction="a")
+                q1 = await scheduler.schedule_image_generation(req1, _raise_gc, wait=False)
+                self.assertEqual(q1["status"], "QUEUED")
+                task1 = scheduler._jobs["req_wf_gc"]["task"]
+                res1 = await task1
+                self.assertEqual(res1["status"], "CANCELLED")
+                self.assertIsNone(task1.exception())
+
+                # Subcase 2: worker returns normally after file-only .cancel_<sha256> flag was touched on disk
+                entered = threading.Event()
+                proceed = threading.Event()
+
+                def _file_cancel_worker(request_id="", session_id="", **kwargs):
+                    entered.set()
+                    proceed.wait(timeout=2.0)
+                    return {"image_id": request_id, "status": "COMPLETED"}
+
+                req2 = CanonicalPhotoRequest(request_id="req_wf_file", session_id="s_wf_2", original_user_instruction="b")
+                await scheduler.schedule_image_generation(req2, _file_cancel_worker, wait=False)
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                flag2 = _cancel_flag_path("s_wf_2", "req_wf_file")
+                flag2.parent.mkdir(parents=True, exist_ok=True)
+                flag2.touch()
+                proceed.set()
+
+                task2 = scheduler._jobs["req_wf_file"]["task"]
+                res2 = await task2
+                self.assertEqual(res2["status"], "CANCELLED")
+                self.assertFalse(flag2.exists())
+                st2 = await scheduler.get_job_status("req_wf_file")
+                self.assertEqual(st2["status"], "CANCELLED")
+
+                # Subcase 3: worker raises generic RuntimeError on wait=False without caller awaiting task
+                def _raise_fail(**kwargs):
+                    raise RuntimeError("boom")
+
+                req3 = CanonicalPhotoRequest(request_id="req_wf_fail", session_id="s_wf_3", original_user_instruction="c")
+                await scheduler.schedule_image_generation(req3, _raise_fail, wait=False)
+                task3 = scheduler._jobs["req_wf_fail"]["task"]
+                while not task3.done():
+                    await asyncio.sleep(0.005)
+                del task3
+                gc.collect()
+                await asyncio.sleep(0.01)
+                self.assertEqual(loop_errors, [])
+            finally:
+                loop.set_exception_handler(prev_handler)
+
+        asyncio.run(_check_wait_false_and_file_only_cancel())
+
+    def test_cancel_terminal_job_returns_409_and_403_on_bad_token_without_orphan_flag(self):
+        import server
+        from server import _cancel_flag_path
+
+        class _DoneImageService:
+            status = {"provider": "moss"}
+
+            def generate(self, scene="", user_name="", request_id="", **kwargs):
+                return {
+                    "image_id": request_id or "done1",
+                    "url": f"/api/image/view/{request_id or 'done1'}?token=cap",
+                    "caption": "done",
+                }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            priv_dir = Path(tmpdir)
+            with patch.object(server, "PRIVATE_GENERATED_DIR", priv_dir):
+                app = create_app(image_service=_DoneImageService())
+                with TestClient(app) as client:
+                    done_resp = client.post(
+                        "/api/image",
+                        headers={"X-Forwarded-For": "30.0.1.1"},
+                        json={"scene": "beach", "session_id": "sess_done", "request_id": "req_done"},
+                    )
+                    self.assertEqual(done_resp.status_code, 200)
+                    done_data = done_resp.json()
+                    self.assertEqual(done_data["status"], "COMPLETED")
+                    cancel_tok = done_data["cancel_token"]
+
+                    flag_path = _cancel_flag_path("sess_done", "req_done")
+                    self.assertFalse(flag_path.exists())
+
+                    # Missing/bad cancel token still returns 403 and creates no file
+                    self.assertEqual(client.post("/api/image/cancel/req_done").status_code, 403)
+                    self.assertEqual(
+                        client.post("/api/image/cancel/req_done", headers={"X-Cancel-Token": "wrong"}).status_code,
+                        403,
+                    )
+                    self.assertFalse(flag_path.exists())
+
+                    # Valid token on COMPLETED job returns 409 without touching .cancel_<sha256>
+                    c_term = client.post("/api/image/cancel/req_done", headers={"X-Cancel-Token": cancel_tok})
+                    self.assertEqual(c_term.status_code, 409)
+                    self.assertEqual(c_term.json()["status"], "COMPLETED")
+                    self.assertEqual(c_term.json()["state"], "COMPLETED")
+                    self.assertFalse(flag_path.exists())
+
+                    st = client.get("/api/image/status/req_done")
+                    self.assertEqual(st.status_code, 200)
+                    self.assertEqual(st.json()["status"], "COMPLETED")
 
 
 if __name__ == "__main__":

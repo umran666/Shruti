@@ -514,18 +514,26 @@ class SharedGPUScheduler:
                             "job_id": record["job_id"],
                             "request_id": record["request_id"],
                         }
-                record["cancel_event"].set()
-                _touch_cancel_flag(record.get("cancel_path"))
-                if record["state"] in (ImageJobState.QUEUED, ImageJobState.RUNNING):
+                current_state = record["state"]
+                if current_state in (ImageJobState.QUEUED, ImageJobState.RUNNING):
+                    record["cancel_event"].set()
+                    _touch_cancel_flag(record.get("cancel_path"))
                     record["state"] = ImageJobState.CANCELLED
                     record["status"] = ImageJobState.CANCELLED.value
                     record["completed_at"] = record.get("completed_at") or time.time()
-                task = record.get("task")
-                if task and not task.done():
-                    task.cancel()
+                    task = record.get("task")
+                    if task and not task.done():
+                        task.cancel()
+                    return {
+                        "status": ImageJobState.CANCELLED.value,
+                        "state": ImageJobState.CANCELLED.value,
+                        "job_id": record["job_id"],
+                        "request_id": record["request_id"],
+                    }
+                state_val = current_state.value if hasattr(current_state, "value") else str(current_state)
                 return {
-                    "status": ImageJobState.CANCELLED.value,
-                    "state": ImageJobState.CANCELLED.value,
+                    "status": state_val,
+                    "state": state_val,
                     "job_id": record["job_id"],
                     "request_id": record["request_id"],
                 }
@@ -606,7 +614,7 @@ class SharedGPUScheduler:
                     )
                     try:
                         res = await asyncio.shield(worker_task)
-                        if cancel_event.is_set():
+                        if cancel_event.is_set() or local_token.is_set():
                             raise GenerationCancelled("Diffusion generation cancelled")
                         # Output verification: verify existence, size > 1024, and magic header
                         img_id = res.get("image_id")
@@ -638,12 +646,11 @@ class SharedGPUScheduler:
                                 LOGGER.debug("Image worker ended during cancellation", exc_info=True)
                         raise
                     except Exception as exc:
-                        if isinstance(exc, GenerationCancelled) or cancel_event.is_set():
-                            _mark_cancelled()
-                        else:
-                            record["state"] = ImageJobState.FAILED
-                            record["status"] = ImageJobState.FAILED.value
-                            record["error"] = str(exc)
+                        if isinstance(exc, GenerationCancelled) or cancel_event.is_set() or local_token.is_set():
+                            return _mark_cancelled()
+                        record["state"] = ImageJobState.FAILED
+                        record["status"] = ImageJobState.FAILED.value
+                        record["error"] = str(exc)
                         raise
             except asyncio.CancelledError:
                 cancel_event.set()
@@ -654,8 +661,14 @@ class SharedGPUScheduler:
 
         if wait:
             return await _execute_job()
+
+        def _on_task_done(done_task: asyncio.Task) -> None:
+            _cleanup_cancel_flag()
+            if not done_task.cancelled():
+                done_task.exception()
+
         task = asyncio.create_task(_execute_job())
-        task.add_done_callback(lambda _t: _cleanup_cancel_flag())
+        task.add_done_callback(_on_task_done)
         record["task"] = task
         return {
             "status": ImageJobState.QUEUED.value,
@@ -783,7 +796,12 @@ def create_app(
         if not provided_token:
             raise HTTPException(403, "Missing or invalid cancel token.")
         cancel_info = await scheduler.cancel_job(job_id, cancel_token=provided_token)
-        if cancel_info.get("status") != ImageJobState.CANCELLED.value:
+        status_val = cancel_info.get("status")
+        if status_val in ("UNAUTHORIZED", "NOT_FOUND"):
+            raise HTTPException(403, "Missing or invalid cancel token.")
+        if status_val in (ImageJobState.COMPLETED.value, ImageJobState.FAILED.value):
+            return JSONResponse(cancel_info, status_code=409, headers={"Cache-Control": "no-store"})
+        if status_val != ImageJobState.CANCELLED.value:
             raise HTTPException(403, "Missing or invalid cancel token.")
         return JSONResponse(cancel_info, headers={"Cache-Control": "no-store"})
 

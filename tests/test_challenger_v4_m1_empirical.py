@@ -865,6 +865,53 @@ class TestMilestone1EmpiricalChallenges(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_cancel_terminal_job_does_not_create_cancel_file_or_overwrite_state(self):
+        """Calling cancel_job on COMPLETED or FAILED jobs returns terminal status and never writes an orphan cancel flag."""
+        from server import _cancel_flag_path
+
+        scheduler = SharedGPUScheduler()
+
+        def ok_dispatch(request_id="", **kwargs):
+            return {"image_id": request_id, "status": "COMPLETED"}
+
+        def fail_dispatch(**kwargs):
+            raise RuntimeError("boom")
+
+        async def run_scenario():
+            req_ok = CanonicalPhotoRequest(
+                request_id=f"req_term_ok_{uuid.uuid4().hex[:6]}",
+                session_id="sess_term_ok",
+                original_user_instruction="ok",
+            )
+            ok_res = await scheduler.schedule_image_generation(req_ok, ok_dispatch, wait=True)
+            self.assertEqual(ok_res["status"], ImageJobState.COMPLETED.value)
+            ok_flag = _cancel_flag_path(req_ok.session_id, req_ok.request_id)
+            self.assertFalse(ok_flag.exists())
+
+            c_ok = await scheduler.cancel_job(req_ok.request_id, cancel_token=ok_res["cancel_token"])
+            self.assertEqual(c_ok["status"], ImageJobState.COMPLETED.value)
+            self.assertEqual(c_ok["state"], ImageJobState.COMPLETED.value)
+            self.assertFalse(ok_flag.exists())
+            self.assertFalse(scheduler._jobs[req_ok.request_id]["cancel_event"].is_set())
+
+            req_fail = CanonicalPhotoRequest(
+                request_id=f"req_term_fail_{uuid.uuid4().hex[:6]}",
+                session_id="sess_term_fail",
+                original_user_instruction="fail",
+            )
+            with self.assertRaises(RuntimeError):
+                await scheduler.schedule_image_generation(req_fail, fail_dispatch, wait=True)
+            fail_flag = _cancel_flag_path(req_fail.session_id, req_fail.request_id)
+            self.assertFalse(fail_flag.exists())
+
+            c_fail = await scheduler.cancel_job(req_fail.request_id)
+            self.assertEqual(c_fail["status"], ImageJobState.FAILED.value)
+            self.assertEqual(c_fail["state"], ImageJobState.FAILED.value)
+            self.assertFalse(fail_flag.exists())
+            self.assertFalse(scheduler._jobs[req_fail.request_id]["cancel_event"].is_set())
+
+        asyncio.run(run_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
