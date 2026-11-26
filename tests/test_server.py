@@ -198,6 +198,36 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(rain_reply, "I'd love to! Taking that photo standing in rain for you right now... 📸✨")
         self.assertNotIn("in standing", rain_reply.lower())
 
+    def test_chat_photo_ack_doing_yoga_and_preposition_prefixes(self):
+        app = create_app()
+        chat_fn, _ = app._deferred_apis[0]
+
+        async def _collect(msg: str) -> str:
+            out = ""
+            async for chunk in chat_fn(msg, "Umran", []):
+                out = chunk
+            return out
+
+        yoga_reply = asyncio.run(_collect("Send me a photo of you doing yoga"))
+        self.assertEqual(yoga_reply, "I'd love to! Taking that photo doing yoga for you right now... 📸✨")
+        self.assertNotIn("in doing", yoga_reply.lower())
+
+        for scene_phrase in (
+            "behind the counter",
+            "around town",
+            "through the forest",
+            "across the street",
+            "between the trees",
+            "over the bridge",
+        ):
+            with self.subTest(scene=scene_phrase):
+                reply = asyncio.run(_collect(f"/imagine {scene_phrase}"))
+                self.assertEqual(
+                    reply,
+                    f"I'd love to! Taking that photo {scene_phrase} for you right now... 📸✨",
+                )
+                self.assertNotIn(f"in {scene_phrase}", reply.lower())
+
         from chat_core import ImageIntent, IntentResult
         from server import _format_photo_ack
 
@@ -928,6 +958,108 @@ class ServerTests(unittest.TestCase):
                     st = client.get("/api/image/status/req_done")
                     self.assertEqual(st.status_code, 200)
                     self.assertEqual(st.json()["status"], "COMPLETED")
+
+    def test_get_header_and_rate_limit_handle_gradio_request_with_items_and_get_headers(self):
+        from starlette.datastructures import Headers
+
+        from server import _get_header
+
+        class _FastMockImageService:
+            status = {"provider": "moss"}
+
+            def generate(self, scene="", user_name="", request_id="", **kwargs):
+                return {
+                    "image_id": request_id or "hdr1",
+                    "url": f"/api/image/view/{request_id or 'hdr1'}?token=tok",
+                    "caption": "ok",
+                }
+
+        class _SlotsOnlyGetHeaders:
+            __slots__ = ("_data",)
+
+            def __init__(self, data: dict[str, str]):
+                self._data = data
+
+            def get(self, key: str, default=None):
+                return self._data.get(key, default)
+
+        class _FakeReq:
+            def __init__(self, headers):
+                self.headers = headers
+
+        gr_req = gr.Request(
+            headers={"items": "evil", "get": "evil", "x-forwarded-for": "1.2.3.4"},
+            client={"host": "127.0.0.1"},
+        )
+        self.assertEqual(_get_header(gr_req, "x-forwarded-for"), "1.2.3.4")
+        self.assertEqual(_get_header(gr_req, "items"), "evil")
+        self.assertEqual(_get_header(gr_req, "get"), "evil")
+
+        # Verify Mapping (Starlette Headers / dict) and __slots__-only fallback as well
+        starlette_req = _FakeReq(Headers({"items": "evil", "get": "evil", "X-Forwarded-For": "2.3.4.5"}))
+        self.assertEqual(_get_header(starlette_req, "x-forwarded-for"), "2.3.4.5")
+        self.assertEqual(_get_header(starlette_req, "items"), "evil")
+        self.assertEqual(_get_header(_FakeReq(_SlotsOnlyGetHeaders({"x-forwarded-for": "3.4.5.6"})), "x-forwarded-for"), "3.4.5.6")
+
+        app = create_app(image_service=_FastMockImageService())
+        img_fn, _ = app._deferred_apis[1]
+
+        async def _exercise_gradio_rate_limit():
+            for i in range(5):
+                req_i = gr.Request(
+                    headers={"items": "evil", "get": "evil", "x-forwarded-for": "1.2.3.4"},
+                    client={"host": "127.0.0.1"},
+                )
+                res = await img_fn(
+                    scene=f"s_{i}",
+                    user_name="Alex",
+                    request_id=f"hdr_ok_{i}",
+                    session_id=f"hdr_sess_{i}",
+                    request=req_i,
+                )
+                self.assertIn("url", res)
+
+            # Different X-Forwarded-For IP with the same shadowed headers must remain unaffected by 1.2.3.4's bucket,
+            # while 1.2.3.4 on the same session hits the 5/session cap cleanly (raising gr.Error, not TypeError).
+            for i in range(5):
+                req_same_sess = gr.Request(
+                    headers={"items": "evil", "get": "evil", "x-forwarded-for": "9.8.7.6"},
+                    client={"host": "127.0.0.1"},
+                )
+                await img_fn(
+                    scene="same",
+                    user_name="Alex",
+                    request_id=f"hdr_s_{i}",
+                    session_id="hdr_shared_sess",
+                    request=req_same_sess,
+                )
+
+            with self.assertRaises(gr.Error):
+                await img_fn(
+                    scene="blocked",
+                    user_name="Alex",
+                    request_id="hdr_s_6",
+                    session_id="hdr_shared_sess",
+                    request=gr.Request(
+                        headers={"items": "evil", "get": "evil", "x-forwarded-for": "9.8.7.6"},
+                        client={"host": "127.0.0.1"},
+                    ),
+                )
+
+            # Confirm 1.2.3.4's IP counter (5) wasn't bypassed by falling back to 127.0.0.1 when 9.8.7.6 ran 6 times
+            ok_1234 = await img_fn(
+                scene="still_under_ip_cap",
+                user_name="Alex",
+                request_id="hdr_ok_6",
+                session_id="hdr_sess_6",
+                request=gr.Request(
+                    headers={"items": "evil", "get": "evil", "x-forwarded-for": "1.2.3.4"},
+                    client={"host": "127.0.0.1"},
+                ),
+            )
+            self.assertIn("url", ok_1234)
+
+        asyncio.run(_exercise_gradio_rate_limit())
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -120,9 +121,10 @@ _REFUSAL_TRIGGERS = (
 )
 _ACK_SCENE_PREFIXES = (
     "in ", "at ", "on ", "by ", "near ", "inside ", "outside ",
-    "under ", "among ", "beside ", "wearing ", "holding ", "with ",
+    "under ", "among ", "beside ", "around ", "through ", "across ",
+    "between ", "over ", "behind ", "wearing ", "holding ", "with ",
     "standing ", "sitting ", "lying ", "kneeling ", "reclining ",
-    "posing ", "drinking ", "eating ", "walking ", "looking ", "smiling ",
+    "posing ", "drinking ", "eating ", "doing ", "walking ", "looking ", "smiling ",
 )
 
 
@@ -311,14 +313,24 @@ def _get_header(request: Any, name: str) -> str:
     if headers is None:
         return ""
     target = name.lower()
-    if hasattr(headers, "items"):
-        values = [str(v) for k, v in headers.items() if str(k).lower() == target and v is not None]
-        if values:
-            return ", ".join(values)
-    elif hasattr(headers, "get"):
-        val = headers.get(name) or headers.get(target)
-        if val is not None:
-            return str(val)
+    if isinstance(headers, Mapping):
+        pairs = headers.items()
+    elif hasattr(headers, "__dict__"):
+        pairs = vars(headers).items()
+    else:
+        items_fn = getattr(headers, "items", None)
+        if callable(items_fn):
+            pairs = items_fn()
+        else:
+            get_fn = getattr(headers, "get", None)
+            if callable(get_fn):
+                val = get_fn(name) or get_fn(target)
+                if val is not None:
+                    return str(val)
+            return ""
+    values = [str(v) for k, v in pairs if str(k).lower() == target and v is not None]
+    if values:
+        return ", ".join(values)
     return ""
 
 
@@ -490,7 +502,6 @@ class SharedGPUScheduler:
             ImageJobState.CANCELLED.value,
         }
         async with self._jobs_lock:
-            _clear_cancel_flag(cancel_path)
             self._jobs.pop(job_id, None)
             self._jobs[job_id] = record
             if len(self._jobs) > _MAX_SCHEDULER_JOBS:
@@ -643,6 +654,7 @@ class SharedGPUScheduler:
                 async with self._gpu_lock:
                     if cancel_event.is_set():
                         return _mark_cancelled()
+                    _clear_cancel_flag(cancel_path)
                     record["state"] = ImageJobState.RUNNING
                     record["status"] = ImageJobState.RUNNING.value
                     record["started_at"] = time.time()

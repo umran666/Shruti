@@ -941,6 +941,103 @@ class TestMilestone1EmpiricalChallenges(unittest.TestCase):
 
         asyncio.run(run_scenario())
 
+    def test_immediate_retry_same_session_request_preserves_cancel_flag_for_inflight_worker(self):
+        """Immediate retry of (session_id, request_id) must NOT unlink .cancel_<sha256> while cancelled attempt 1 still holds _gpu_lock."""
+        from image_backend import GenerationCancelled
+        from server import _cancel_flag_path, _FileCancelToken
+
+        scheduler = SharedGPUScheduler()
+        attempt1_entered = threading.Event()
+        allow_attempt1_poll = threading.Event()
+        attempt2_entered = threading.Event()
+        attempts: list[tuple[str, bool]] = []
+        created_files: list[Path] = []
+
+        def dispatch_fn(scene="", user_name="", request_id="", session_id="", cancel_token=None, **kwargs):
+            disk_only_token = _FileCancelToken(cancel_path=_cancel_flag_path(session_id, request_id))
+            if scene == "attempt1":
+                attempt1_entered.set()
+                allow_attempt1_poll.wait(timeout=3.0)
+                saw_cancel_file = disk_only_token.is_set()
+                attempts.append(("attempt1", saw_cancel_file))
+                if saw_cancel_file:
+                    raise GenerationCancelled("Diffusion generation cancelled")
+                return {"image_id": request_id, "status": "COMPLETED"}
+
+            attempt2_entered.set()
+            attempts.append(("attempt2", disk_only_token.is_set()))
+            out_path = PRIVATE_GENERATED_DIR / f"{request_id}.webp"
+            header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+            out_path.write_bytes(header + b"\x00" * 1050)
+            created_files.append(out_path)
+            return {"image_id": request_id, "status": "COMPLETED"}
+
+        async def run_scenario():
+            sess_id = f"sess_retry_{uuid.uuid4().hex[:6]}"
+            req_id = f"req_retry_{uuid.uuid4().hex[:6]}"
+            flag_path = _cancel_flag_path(sess_id, req_id)
+            self.assertIsNotNone(flag_path)
+            flag_path.unlink(missing_ok=True)
+
+            try:
+                req1 = CanonicalPhotoRequest(
+                    request_id=req_id,
+                    session_id=sess_id,
+                    original_user_instruction="attempt1",
+                )
+                await scheduler.schedule_image_generation(req1, dispatch_fn, wait=False)
+                task1 = scheduler._jobs[req_id]["task"]
+                while not attempt1_entered.is_set():
+                    await asyncio.sleep(0.005)
+
+                # Cancel attempt 1 while it is blocked inside worker_task holding _gpu_lock
+                cancel_res = await scheduler.cancel_job(req_id)
+                self.assertEqual(cancel_res["status"], ImageJobState.CANCELLED.value)
+                await asyncio.sleep(0.02)
+                self.assertTrue(scheduler._gpu_lock.locked())
+                self.assertTrue(flag_path.is_file())
+
+                # Immediately retry with identical (session_id, request_id) BEFORE attempt 1 exits
+                req2 = CanonicalPhotoRequest(
+                    request_id=req_id,
+                    session_id=sess_id,
+                    original_user_instruction="attempt2",
+                )
+                reg2 = await scheduler.schedule_image_generation(req2, dispatch_fn, wait=False)
+                self.assertEqual(reg2["status"], ImageJobState.QUEUED.value)
+                task2 = scheduler._jobs[req_id]["task"]
+                await asyncio.sleep(0.02)
+
+                self.assertFalse(attempt2_entered.is_set())
+                self.assertTrue(
+                    flag_path.is_file(),
+                    "Immediate retry deleted .cancel_<sha256> while cancelled attempt 1 was still running!",
+                )
+
+                # Unblock attempt 1 so it polls .cancel_<sha256> on disk and exits
+                allow_attempt1_poll.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task1
+
+                res2 = await task2
+                self.assertEqual(res2["status"], ImageJobState.COMPLETED.value)
+                self.assertEqual(attempts, [("attempt1", True), ("attempt2", False)])
+                self.assertFalse(flag_path.exists())
+                st2 = await scheduler.get_job_status(req_id)
+                self.assertEqual(st2["status"], ImageJobState.COMPLETED.value)
+            finally:
+                allow_attempt1_poll.set()
+                flag_path.unlink(missing_ok=True)
+
+        try:
+            asyncio.run(run_scenario())
+        finally:
+            for path in created_files:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
