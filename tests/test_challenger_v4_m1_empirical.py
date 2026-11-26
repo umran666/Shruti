@@ -1,0 +1,696 @@
+"""Empirical Challenger Test Suite for Milestone 1 (challenger_v4_m1_2).
+
+Exhaustive empirical challenge suite verifying:
+1. Concurrency: Parallel interleaved text and image requests through SharedGPUScheduler
+   enforce strict mutual exclusion under lock (max concurrent active workers == 1).
+2. Text LLM Failure Immunity: Simulating text LLM uninitialized (None), throwing on call,
+   or failing mid-stream while verifying explicit photo chat requests stream companion
+   photo acknowledgments and /api/image completes independently without crashing.
+3. State Machine & Output Verification: Request lifecycle transitions QUEUED -> RUNNING -> COMPLETED,
+   and truncated (<1024 bytes) or corrupted header outputs fail verification and transition
+   state to FAILED instead of COMPLETED.
+4. Cancellation: Job cancellation (/api/image/cancel/{job_id}) properly aborts queued and
+   running jobs, sets cancel events, and transitions state to CANCELLED.
+"""
+
+import asyncio
+import concurrent.futures
+import threading
+import time
+import unittest
+import uuid
+
+from fastapi.testclient import TestClient
+
+from image_backend import (
+    PNG_MAGIC,
+    PRIVATE_GENERATED_DIR,
+    WEBP_FORMAT_MAGIC,
+    WEBP_RIFF_MAGIC,
+    CanonicalPhotoRequest,
+    ImageJobState,
+    verify_image_output,
+)
+from server import SharedGPUScheduler, create_app
+
+
+class TestMilestone1EmpiricalChallenges(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        PRIVATE_GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        try:
+            loop = asyncio.get_event_loop_policy().get_event_loop()
+            if loop and not loop.is_closed():
+                loop.close()
+        except Exception:
+            pass
+        asyncio.set_event_loop(None)
+
+    # =========================================================================
+    # AREA 1: STRESS TEST CONCURRENCY & MUTUAL EXCLUSION UNDER SHAREDGPUSCHEDULER
+    # =========================================================================
+
+    def test_scheduler_interleaved_text_and_image_mutual_exclusion(self):
+        """Stress-test SharedGPUScheduler with interleaved parallel text and image requests.
+
+        Verify strictly:
+        - Max active workers in critical GPU section is never > 1 (strictly serialized).
+        - All parallel text and image jobs complete successfully without deadlock.
+        """
+        active_gpu_workers = 0
+        max_concurrent_gpu_workers = 0
+        counter_lock = threading.Lock()
+        completed_text = 0
+        completed_image = 0
+
+        scheduler = SharedGPUScheduler()
+
+        def instrumented_text_runner(message, user_name, history):
+            nonlocal active_gpu_workers, max_concurrent_gpu_workers, completed_text
+            with counter_lock:
+                active_gpu_workers += 1
+                if active_gpu_workers > max_concurrent_gpu_workers:
+                    max_concurrent_gpu_workers = active_gpu_workers
+            try:
+                # Assert strict serialization inside GPU critical section
+                self.assertLessEqual(active_gpu_workers, 1, "Concurrent worker violation during text streaming!")
+                time.sleep(0.015)
+                yield f"Reply to {message}"
+            finally:
+                with counter_lock:
+                    active_gpu_workers -= 1
+                    completed_text += 1
+
+        def instrumented_image_dispatch(scene="", user_name="", request_id="", **kwargs):
+            nonlocal active_gpu_workers, max_concurrent_gpu_workers, completed_image
+            with counter_lock:
+                active_gpu_workers += 1
+                if active_gpu_workers > max_concurrent_gpu_workers:
+                    max_concurrent_gpu_workers = active_gpu_workers
+            try:
+                # Assert strict serialization inside GPU critical section
+                self.assertLessEqual(active_gpu_workers, 1, "Concurrent worker violation during image generation!")
+                time.sleep(0.02)
+                # Write a valid dummy WebP file to satisfy output verification
+                img_id = request_id or uuid.uuid4().hex
+                dummy_path = PRIVATE_GENERATED_DIR / f"{img_id}.webp"
+                header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+                payload = header + b"\x00" * 1050
+                dummy_path.write_bytes(payload)
+                return {
+                    "image_id": img_id,
+                    "url": f"/api/image/view/{img_id}?token=tok_{img_id}",
+                    "status": "COMPLETED",
+                }
+            finally:
+                with counter_lock:
+                    active_gpu_workers -= 1
+                    completed_image += 1
+
+        async def run_parallel_mixed_workload():
+            tasks = []
+            num_text = 10
+            num_image = 10
+
+            for i in range(num_text):
+                async def _text_job(idx):
+                    chunks = []
+                    async for chunk in scheduler.schedule_text_generation(
+                        instrumented_text_runner, f"msg_{idx}", "user", []
+                    ):
+                        chunks.append(chunk)
+                    return chunks
+                tasks.append(_text_job(i))
+
+            for j in range(num_image):
+                async def _image_job(idx):
+                    req = CanonicalPhotoRequest(
+                        request_id=f"req_mixed_{idx}_{uuid.uuid4().hex[:6]}",
+                        original_user_instruction=f"photo {idx}",
+                    )
+                    return await scheduler.schedule_image_generation(
+                        req, instrumented_image_dispatch, wait=True
+                    )
+                tasks.append(_image_job(j))
+
+            import random
+            random.seed(42)
+            random.shuffle(tasks)
+
+            return await asyncio.gather(*tasks)
+
+        results = asyncio.run(run_parallel_mixed_workload())
+        self.assertEqual(len(results), 20)
+        self.assertEqual(completed_text, 10)
+        self.assertEqual(completed_image, 10)
+        self.assertEqual(
+            max_concurrent_gpu_workers,
+            1,
+            f"Mutual exclusion failure! Observed {max_concurrent_gpu_workers} concurrent GPU workers.",
+        )
+
+    def test_http_parallel_image_requests_serialization(self):
+        """Verify multiple parallel HTTP requests to /api/image strictly serialize on GPU."""
+        active_gpu_workers = 0
+        max_concurrent_gpu_workers = 0
+        counter_lock = threading.Lock()
+
+        class ConcurrentMockImageService:
+            status = {}
+
+            def generate(self, **kwargs):
+                nonlocal active_gpu_workers, max_concurrent_gpu_workers
+                with counter_lock:
+                    active_gpu_workers += 1
+                    if active_gpu_workers > max_concurrent_gpu_workers:
+                        max_concurrent_gpu_workers = active_gpu_workers
+                try:
+                    time.sleep(0.025)
+                    req_id = kwargs.get("request_id") or uuid.uuid4().hex
+                    out_path = PRIVATE_GENERATED_DIR / f"{req_id}.webp"
+                    header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+                    out_path.write_bytes(header + b"\x00" * 1050)
+                    return {
+                        "image_id": req_id,
+                        "url": f"/api/image/view/{req_id}?token=tok",
+                        "status": "COMPLETED",
+                    }
+                finally:
+                    with counter_lock:
+                        active_gpu_workers -= 1
+
+        app = create_app(image_service=ConcurrentMockImageService())
+
+        with TestClient(app) as client:
+            test_id = uuid.uuid4().hex[:6]
+
+            def send_req(idx):
+                return client.post(
+                    "/api/image",
+                    json={
+                        "scene": f"portrait {idx}",
+                        "session_id": f"sess_{test_id}_{idx}",
+                        "request_id": f"req_{test_id}_{idx}",
+                        "wait": True,
+                    },
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                futures = [executor.submit(send_req, i) for i in range(8)]
+                results = [f.result() for f in futures]
+
+            for r in results:
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["status"], "COMPLETED")
+
+            self.assertEqual(
+                max_concurrent_gpu_workers,
+                1,
+                f"Concurrent GPU access detected across parallel /api/image requests: {max_concurrent_gpu_workers} > 1",
+            )
+
+    def test_http_chat_stream_blocks_image_request_until_completion(self):
+        """Verify chat stream holds GPU gate and blocks concurrent /api/image until released."""
+        execution_events = []
+        chat_entered = threading.Event()
+        chat_release = threading.Event()
+
+        def slow_text_runner(message, user_name, history):
+            execution_events.append("chat_start")
+            chat_entered.set()
+            chat_release.wait(timeout=2.0)
+            execution_events.append("chat_end")
+            yield "token1"
+            yield "token2"
+
+        class BlockingImageService:
+            status = {}
+
+            def generate(self, **kwargs):
+                execution_events.append("image_start")
+                time.sleep(0.01)
+                execution_events.append("image_end")
+                req_id = kwargs.get("request_id") or uuid.uuid4().hex
+                out_path = PRIVATE_GENERATED_DIR / f"{req_id}.webp"
+                header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+                out_path.write_bytes(header + b"\x00" * 1050)
+                return {
+                    "image_id": req_id,
+                    "url": f"/api/image/view/{req_id}?token=tok",
+                    "status": "COMPLETED",
+                }
+
+        app = create_app(runner=slow_text_runner, image_service=BlockingImageService())
+        chat_fn, _ = app._deferred_apis[0]
+
+        async def run_scenario():
+            stream = chat_fn("hello", "Alex", [])
+            stream_task = asyncio.create_task(anext(stream))
+
+            while not chat_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            with TestClient(app) as client:
+                img_future = asyncio.to_thread(
+                    client.post,
+                    "/api/image",
+                    json={"scene": "photo", "session_id": f"sess_block_{uuid.uuid4().hex[:6]}", "wait": True},
+                )
+
+                # Wait slightly to ensure image request has arrived and is waiting on lock
+                await asyncio.sleep(0.05)
+                self.assertNotIn(
+                    "image_start",
+                    execution_events,
+                    "Image generation started while chat was still holding GPU lock!",
+                )
+
+                # Release chat stream
+                chat_release.set()
+                await stream_task
+                await stream.aclose()
+
+                # Now image should complete
+                resp = await img_future
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["status"], "COMPLETED")
+                self.assertEqual(
+                    execution_events,
+                    ["chat_start", "chat_end", "image_start", "image_end"],
+                    f"Unexpected order of execution: {execution_events}",
+                )
+
+        asyncio.run(run_scenario())
+
+    # =========================================================================
+    # AREA 2: STRESS TEST TEXT LLM FAILURE IMMUNITY
+    # =========================================================================
+
+    def test_explicit_photo_chat_when_text_llm_is_uninitialized(self):
+        """When text LLM engine and runner are None, explicit photo requests succeed gracefully."""
+        app = create_app(engine=None, runner=None)
+        chat_fn, _ = app._deferred_apis[0]
+
+        async def _call_chat(msg):
+            chunks = []
+            async for chunk in chat_fn(msg, "Alex", []):
+                chunks.append(chunk)
+            return "".join(chunks)
+
+        # 1. Explicit selfie request (R1 / Acceptance Criteria)
+        res1 = asyncio.run(_call_chat("Send a selfie in a red saree"))
+        self.assertTrue(len(res1) > 0, "Response must not be empty")
+        self.assertTrue(
+            "selfie" in res1.lower() or "photo" in res1.lower(),
+            f"Expected photo acknowledgment but got: {res1}",
+        )
+
+        # 2. Explicit bikini/swimwear photo request (R5 / Acceptance Criteria)
+        res2 = asyncio.run(_call_chat("Picture of you in a bikini at sunset"))
+        self.assertTrue(len(res2) > 0)
+        self.assertTrue(
+            "photo" in res2.lower() or "bikini" in res2.lower() or "sunset" in res2.lower(),
+            f"Expected photo acknowledgment but got: {res2}",
+        )
+
+    def test_explicit_photo_chat_when_runner_throws_exception(self):
+        """When text LLM throws RuntimeError, explicit photo chat handles it gracefully."""
+        def broken_runner(message, user_name, history):
+            raise RuntimeError("CUDA Out of Memory on Text LLM!")
+
+        app = create_app(runner=broken_runner)
+        chat_fn, _ = app._deferred_apis[0]
+
+        async def _call_chat(msg):
+            chunks = []
+            async for chunk in chat_fn(msg, "Alex", []):
+                chunks.append(chunk)
+            return "".join(chunks)
+
+        # Explicit photo should NOT crash with 500 / unhandled exception
+        res = asyncio.run(_call_chat("Can you send a selfie?"))
+        self.assertTrue(
+            "selfie" in res.lower() or "photo" in res.lower(),
+            f"Expected companion photo acknowledgment despite LLM crash, got: {res}",
+        )
+
+        # Non-photo chat SHOULD propagate the error (immunity is strictly for photos)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(_call_chat("Explain general relativity"))
+
+    def test_explicit_photo_chat_when_runner_fails_midstream_token0(self):
+        """When text LLM generator raises on token 0, explicit photo chat falls back to photo acknowledgment."""
+        def exploding_stream(message, user_name, history):
+            if False:
+                yield "never"
+            raise RuntimeError("Pipeline failed on first token generation")
+
+        app = create_app(runner=exploding_stream)
+        chat_fn, _ = app._deferred_apis[0]
+
+        async def _call_chat(msg):
+            chunks = []
+            async for chunk in chat_fn(msg, "Alex", []):
+                chunks.append(chunk)
+            return "".join(chunks)
+
+        res = asyncio.run(_call_chat("Take a photo of you in a red saree"))
+        self.assertTrue(
+            "photo" in res.lower() or "saree" in res.lower(),
+            f"Expected companion photo acknowledgment on mid-stream failure, got: {res}",
+        )
+
+    def test_api_image_succeeds_when_text_llm_is_dead(self):
+        """Verify POST /api/image completes independently when text LLM is dead/uninitialized."""
+        class WorkingMockImageService:
+            status = {}
+
+            def generate(self, **kwargs):
+                req_id = kwargs.get("request_id") or uuid.uuid4().hex
+                out_path = PRIVATE_GENERATED_DIR / f"{req_id}.webp"
+                header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+                out_path.write_bytes(header + b"\x00" * 1050)
+                return {
+                    "image_id": req_id,
+                    "url": f"/api/image/view/{req_id}?token=valid_tok",
+                    "status": "COMPLETED",
+                }
+
+        # App created with NO text engine and NO runner
+        app = create_app(engine=None, runner=None, image_service=WorkingMockImageService())
+
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/image",
+                json={
+                    "original_user_instruction": "Send a selfie in a red saree",
+                    "session_id": "sess_dead_llm",
+                    "request_id": f"req_dead_{uuid.uuid4().hex[:6]}",
+                },
+            )
+            self.assertEqual(resp.status_code, 200, f"Expected 200 OK, got {resp.status_code}: {resp.text}")
+            data = resp.json()
+            self.assertEqual(data["status"], "COMPLETED")
+            self.assertIn("url", data)
+
+    # =========================================================================
+    # AREA 3: STRESS TEST STATE MACHINE & OUTPUT VERIFICATION
+    # =========================================================================
+
+    def test_job_state_transitions_queued_running_completed(self):
+        """Verify lifecycle transitions: QUEUED (immediate ack) -> RUNNING -> COMPLETED."""
+        barrier = threading.Event()
+
+        class ObservableImageService:
+            status = {}
+
+            def generate(self, **kwargs):
+                barrier.wait(timeout=2.0)
+                req_id = kwargs.get("request_id") or uuid.uuid4().hex
+                out_path = PRIVATE_GENERATED_DIR / f"{req_id}.webp"
+                header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+                out_path.write_bytes(header + b"\x00" * 1050)
+                return {
+                    "image_id": req_id,
+                    "url": f"/api/image/view/{req_id}?token=tok",
+                    "status": "COMPLETED",
+                }
+
+        app = create_app(image_service=ObservableImageService())
+
+        with TestClient(app) as client:
+            req_id = f"req_state_{uuid.uuid4().hex[:8]}"
+            # Dispatch with wait=False for immediate deterministic acknowledgment
+            resp = client.post(
+                "/api/image",
+                json={
+                    "scene": "state machine test",
+                    "request_id": req_id,
+                    "session_id": "sess_state",
+                    "wait": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            initial_data = resp.json()
+            self.assertEqual(initial_data["status"], ImageJobState.QUEUED.value)
+            self.assertEqual(initial_data["job_id"], req_id)
+
+            # Check status before releasing barrier (must be QUEUED or RUNNING)
+            st_resp = client.get(f"/api/image/status/{req_id}")
+            self.assertEqual(st_resp.status_code, 200)
+            pre_status = st_resp.json()["status"]
+            self.assertIn(pre_status, (ImageJobState.QUEUED.value, ImageJobState.RUNNING.value))
+
+            # Release barrier to allow generation to complete
+            barrier.set()
+            time.sleep(0.05)
+
+            # Poll until COMPLETED
+            final_status = None
+            for _ in range(25):
+                st_resp = client.get(f"/api/image/status/{req_id}")
+                if st_resp.json().get("status") == ImageJobState.COMPLETED.value:
+                    final_status = st_resp.json()
+                    break
+                time.sleep(0.02)
+
+            self.assertIsNotNone(final_status, "Job failed to reach COMPLETED state!")
+            self.assertEqual(final_status["status"], ImageJobState.COMPLETED.value)
+            self.assertIn("url", final_status)
+            self.assertEqual(final_status["job_id"], req_id)
+
+    def test_verify_image_output_boundary_matrix(self):
+        """Stress-test verify_image_output across size boundaries and header corruptions."""
+        test_dir = PRIVATE_GENERATED_DIR / "verification_stress"
+        test_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Non-existent file
+        self.assertFalse(verify_image_output(test_dir / "non_existent.webp"))
+
+        # 2. 0-byte file
+        zero_file = test_dir / "zero.png"
+        zero_file.write_bytes(b"")
+        self.assertFalse(verify_image_output(zero_file))
+
+        # 3. 500-byte file (<1024) with valid PNG header
+        trunc_png = test_dir / "trunc.png"
+        trunc_png.write_bytes(PNG_MAGIC + b"\x00" * 492)
+        self.assertEqual(trunc_png.stat().st_size, 500)
+        self.assertFalse(verify_image_output(trunc_png, min_size=1024))
+
+        # 4. Exactly 1024-byte file (boundary: <= min_size must fail)
+        exact_1024 = test_dir / "exact_1024.png"
+        exact_1024.write_bytes(PNG_MAGIC + b"\x00" * (1024 - len(PNG_MAGIC)))
+        self.assertEqual(exact_1024.stat().st_size, 1024)
+        self.assertFalse(verify_image_output(exact_1024, min_size=1024))
+
+        # 5. 1025-byte file with valid PNG header (valid)
+        valid_png = test_dir / "valid.png"
+        valid_png.write_bytes(PNG_MAGIC + b"\x00" * (1025 - len(PNG_MAGIC)))
+        self.assertEqual(valid_png.stat().st_size, 1025)
+        self.assertTrue(verify_image_output(valid_png, min_size=1024))
+
+        # 6. 1025-byte file with valid WebP header (valid)
+        valid_webp = test_dir / "valid.webp"
+        webp_hdr = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+        valid_webp.write_bytes(webp_hdr + b"\x00" * (1025 - len(webp_hdr)))
+        self.assertEqual(valid_webp.stat().st_size, 1025)
+        self.assertTrue(verify_image_output(valid_webp, min_size=1024))
+
+        # 7. 2000-byte file with all zeros (invalid header)
+        corrupt_zeros = test_dir / "zeros.webp"
+        corrupt_zeros.write_bytes(b"\x00" * 2000)
+        self.assertFalse(verify_image_output(corrupt_zeros, min_size=1024))
+
+        # 8. 2000-byte file with corrupted WebP format bytes
+        corrupt_webp = test_dir / "bad_webp.webp"
+        bad_hdr = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + b"FAIL" + b"VP8 "
+        corrupt_webp.write_bytes(bad_hdr + b"\x00" * (2000 - len(bad_hdr)))
+        self.assertFalse(verify_image_output(corrupt_webp, min_size=1024))
+
+    def test_corrupted_output_causes_job_to_transition_to_failed(self):
+        """When generated file is corrupted or <1024 bytes, job transitions to FAILED (never COMPLETED)."""
+        scheduler = SharedGPUScheduler()
+
+        def corrupted_image_dispatch(scene="", user_name="", request_id="", **kwargs):
+            img_id = request_id or uuid.uuid4().hex
+            corrupted_path = PRIVATE_GENERATED_DIR / f"{img_id}.webp"
+            # Write only 300 bytes (corrupted/truncated)
+            corrupted_path.write_bytes(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 280)
+            self.assertLess(corrupted_path.stat().st_size, 1024)
+            return {
+                "image_id": img_id,
+                "url": f"/api/image/view/{img_id}?token=tok",
+                "status": "COMPLETED",
+            }
+
+        req = CanonicalPhotoRequest(
+            request_id=f"req_corrupt_{uuid.uuid4().hex[:6]}",
+            original_user_instruction="photo in garden",
+        )
+
+        # schedule_image_generation should catch verification failure and raise
+        with self.assertRaises(RuntimeError) as ctx:
+            asyncio.run(scheduler.schedule_image_generation(req, corrupted_image_dispatch, wait=True))
+        self.assertIn("Output verification failed", str(ctx.exception))
+
+        # Crucial check: Job record state in scheduler MUST be FAILED, NOT COMPLETED!
+        status_record = asyncio.run(scheduler.get_job_status(req.request_id))
+        self.assertIsNotNone(status_record)
+        self.assertEqual(
+            status_record["state"],
+            ImageJobState.FAILED.value,
+            f"State must be FAILED upon output verification failure, got: {status_record['state']}",
+        )
+        self.assertEqual(status_record["status"], ImageJobState.FAILED.value)
+        self.assertIn("Output verification failed", status_record["error"])
+
+    # =========================================================================
+    # AREA 4: STRESS TEST CANCELLATION
+    # =========================================================================
+
+    def test_cancel_queued_job_aborts_prior_to_gpu_execution(self):
+        """Cancelling a queued job transitions state to CANCELLED and never runs on GPU."""
+        scheduler = SharedGPUScheduler()
+        dispatch_executed = threading.Event()
+
+        def dummy_dispatch(scene="", user_name="", request_id="", **kwargs):
+            dispatch_executed.set()
+            return {"image_id": request_id, "status": "COMPLETED"}
+
+        async def run_scenario():
+            # Acquire GPU lock externally to simulate long running task holding GPU
+            await scheduler._gpu_lock.acquire()
+
+            # Schedule image job with wait=False (registers as QUEUED)
+            req = CanonicalPhotoRequest(
+                request_id=f"req_cancel_queued_{uuid.uuid4().hex[:6]}",
+                original_user_instruction="cancel queued test",
+            )
+            reg_info = await scheduler.schedule_image_generation(req, dummy_dispatch, wait=False)
+            self.assertEqual(reg_info["status"], ImageJobState.QUEUED.value)
+
+            # Cancel while still QUEUED
+            cancel_res = await scheduler.cancel_job(req.request_id)
+            self.assertEqual(cancel_res["status"], ImageJobState.CANCELLED.value)
+
+            # Verify status is CANCELLED immediately
+            st = await scheduler.get_job_status(req.request_id)
+            self.assertEqual(st["state"], ImageJobState.CANCELLED.value)
+
+            # Now release GPU lock
+            scheduler._gpu_lock.release()
+
+            # Give event loop a cycle to run any pending queued tasks
+            await asyncio.sleep(0.05)
+
+            # Verify dispatch was NEVER executed
+            self.assertFalse(dispatch_executed.is_set(), "Cancelled job must never execute on GPU!")
+
+            # Verify final state remains CANCELLED
+            st_final = await scheduler.get_job_status(req.request_id)
+            self.assertEqual(st_final["state"], ImageJobState.CANCELLED.value)
+
+        asyncio.run(run_scenario())
+
+    def test_cancel_running_job_signals_cancel_event_and_transitions_to_cancelled(self):
+        """Cancelling an active running job sets cancel_token and transitions to CANCELLED."""
+        scheduler = SharedGPUScheduler()
+        job_started = threading.Event()
+        cancel_token_received = threading.Event()
+
+        def slow_cancellable_dispatch(scene="", user_name="", request_id="", cancel_token=None, **kwargs):
+            job_started.set()
+            # Simulate polling cancel_token during diffusion steps
+            for _ in range(50):
+                if cancel_token and cancel_token.is_set():
+                    cancel_token_received.set()
+                    raise RuntimeError("Diffusion generation cancelled")
+                time.sleep(0.02)
+            return {"image_id": request_id, "status": "COMPLETED"}
+
+        async def run_scenario():
+            req = CanonicalPhotoRequest(
+                request_id=f"req_cancel_run_{uuid.uuid4().hex[:6]}",
+                original_user_instruction="cancel running test",
+            )
+            # Launch async job
+            await scheduler.schedule_image_generation(req, slow_cancellable_dispatch, wait=False)
+
+            # Wait until job enters execution
+            while not job_started.is_set():
+                await asyncio.sleep(0.005)
+
+            # Job is now RUNNING; trigger cancellation
+            cancel_res = await scheduler.cancel_job(req.request_id)
+            self.assertEqual(cancel_res["status"], ImageJobState.CANCELLED.value)
+
+            # Wait for dispatch to detect cancellation
+            for _ in range(25):
+                if cancel_token_received.is_set():
+                    break
+                await asyncio.sleep(0.02)
+
+            self.assertTrue(cancel_token_received.is_set(), "cancel_token was not signaled to worker!")
+
+            # Check status is CANCELLED
+            st = await scheduler.get_job_status(req.request_id)
+            self.assertEqual(
+                st["state"],
+                ImageJobState.CANCELLED.value,
+                f"Expected CANCELLED state, got: {st['state']}",
+            )
+
+        asyncio.run(run_scenario())
+
+    def test_cancel_unknown_job_returns_not_found(self):
+        """HTTP cancel without or with bogus token returns 403 (no oracle); direct scheduler returns NOT_FOUND."""
+        app = create_app()
+        with TestClient(app) as client:
+            resp_no_tok = client.post("/api/image/cancel/non_existent_job_123")
+            self.assertEqual(resp_no_tok.status_code, 403)
+
+            resp_bogus_query = client.post("/api/image/cancel/non_existent_job_123?cancel_token=bogus_tok")
+            self.assertEqual(resp_bogus_query.status_code, 403)
+
+            resp_bogus_hdr = client.post(
+                "/api/image/cancel/non_existent_job_123",
+                headers={"X-Cancel-Token": "bogus_tok"},
+            )
+            self.assertEqual(resp_bogus_hdr.status_code, 403)
+
+        scheduler = SharedGPUScheduler()
+        direct_res = asyncio.run(scheduler.cancel_job("non_existent_job_123"))
+        self.assertEqual(direct_res["status"], "NOT_FOUND")
+
+    def test_scheduler_job_map_bounded_with_all_active_first_128(self):
+        """Registering 600 active/terminal jobs always keeps scheduler._jobs bounded at <= 512."""
+        async def run_eviction_checks():
+            # Scenario A: first 128 active, middle 200 terminal, remaining 272 active -> terminal jobs evicted
+            sched_mixed = SharedGPUScheduler()
+            for i in range(600):
+                rec = await sched_mixed.register_job(
+                    CanonicalPhotoRequest(request_id=f"mixed_{i}", original_user_instruction="test")
+                )
+                if 128 <= i < 328:
+                    rec["state"] = ImageJobState.COMPLETED
+                    rec["status"] = ImageJobState.COMPLETED.value
+            self.assertLessEqual(len(sched_mixed._jobs), 512)
+            self.assertIn("mixed_599", sched_mixed._jobs)
+
+            # Scenario B: all 600 jobs active (QUEUED) -> oldest evicted, <= 512 maintained, newest retained
+            sched_active = SharedGPUScheduler()
+            for i in range(600):
+                await sched_active.register_job(
+                    CanonicalPhotoRequest(request_id=f"active_{i}", original_user_instruction="test")
+                )
+            self.assertLessEqual(len(sched_active._jobs), 512)
+            self.assertIn("active_599", sched_active._jobs)
+
+        asyncio.run(run_eviction_checks())
+
+
+if __name__ == "__main__":
+    unittest.main()

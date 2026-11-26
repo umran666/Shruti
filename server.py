@@ -31,12 +31,15 @@ except (ImportError, OSError):
 
 import asyncio
 import inspect
+import json
 import logging
 import os
+import secrets
 import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 import uuid
 from uuid import UUID
 
@@ -67,7 +70,7 @@ _gr_utils.safe_get_lock = _harmonized_safe_get_lock
 _gr_utils.safe_get_stop_event = _harmonized_safe_get_stop_event
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from pydantic import BaseModel
 
 from chat_core import (
@@ -172,6 +175,185 @@ class ImageRequest(BaseModel):
     sync: bool | None = None
 
 
+_MAX_SCHEDULER_JOBS = 512
+_MAX_RATE_LIMIT_KEYS = 4096
+_DEFAULT_RATE_LIMIT_SESSION = 5
+_DEFAULT_RATE_LIMIT_IP = 12
+_DEFAULT_RATE_LIMIT_WINDOW = 60.0
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _get_header(request: Any, name: str) -> str:
+    """Case-insensitively extract a header value from FastAPI Request, gr.Request, or dict-like headers."""
+    if request is None:
+        return ""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    target = name.lower()
+    if hasattr(headers, "items"):
+        values = [str(v) for k, v in headers.items() if str(k).lower() == target and v is not None]
+        if values:
+            return ", ".join(values)
+    elif hasattr(headers, "get"):
+        val = headers.get(name) or headers.get(target)
+        if val is not None:
+            return str(val)
+    return ""
+
+
+def _extract_client_ip(request: Any) -> str:
+    """Extract client IP using rightmost non-empty X-Forwarded-For hop, else request.client.host, else 'unknown'."""
+    if request is None:
+        return "unknown"
+    xff = _get_header(request, "x-forwarded-for")
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        if hops:
+            return hops[-1]
+    client = getattr(request, "client", None)
+    if client is not None:
+        host = getattr(client, "host", None)
+        if host is None and isinstance(client, dict):
+            host = client.get("host")
+        if host:
+            clean_host = str(host).strip()
+            if clean_host:
+                return clean_host
+    return "unknown"
+
+
+def _parse_origin_tuple(raw_url: str) -> tuple[str, str, int] | None:
+    """Parse an HTTP(S) URL into normalized (scheme, hostname, effective_port)."""
+    try:
+        parsed = urlsplit(raw_url.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, eff_port)
+
+
+def _expected_request_origins(request: Any) -> set[tuple[str, str, int]]:
+    """Build allowed (scheme, hostname, port) origins from the incoming request and SPACE_HOST."""
+    origins: set[tuple[str, str, int]] = set()
+    url_str = str(getattr(request, "url", "") or "").strip()
+    url_parsed = None
+    if url_str:
+        try:
+            url_parsed = urlsplit(url_str)
+        except ValueError:
+            url_parsed = None
+
+    xfp = _get_header(request, "x-forwarded-proto").split(",")[0].strip().lower()
+    req_scheme = xfp if xfp in ("http", "https") else (
+        (url_parsed.scheme.lower() if url_parsed and url_parsed.scheme else "") or "http"
+    )
+
+    host_candidates: list[str] = []
+    host_hdr = _get_header(request, "host").strip()
+    if host_hdr:
+        host_candidates.append(host_hdr)
+    if url_parsed and url_parsed.netloc:
+        host_candidates.append(url_parsed.netloc)
+    if not host_candidates or any(h.split(":")[0].lower() in ("localhost", "127.0.0.1", "0.0.0.0") for h in host_candidates):
+        xfh = _get_header(request, "x-forwarded-host").split(",")[0].strip()
+        if xfh:
+            host_candidates.append(xfh)
+
+    for raw_host in host_candidates:
+        try:
+            hp = urlsplit(f"//{raw_host}")
+            port = hp.port
+        except ValueError:
+            continue
+        hostname = (hp.hostname or "").lower()
+        if not hostname:
+            continue
+        eff_port = port if port is not None else (443 if req_scheme == "https" else 80)
+        origins.add((req_scheme, hostname, eff_port))
+
+    space_host = os.environ.get("SPACE_HOST", "").strip().lower()
+    if space_host:
+        parsed_space = _parse_origin_tuple(f"https://{space_host}")
+        if parsed_space is not None:
+            origins.add(parsed_space)
+
+    return origins
+
+
+def _validate_request_origin(request: Any) -> None:
+    """Reject cross-site Origin or Referer headers with 403 while permitting missing-Origin REST calls."""
+    if request is None:
+        return
+    origin = _get_header(request, "origin").strip()
+    referer = _get_header(request, "referer").strip()
+    sec_fetch_site = _get_header(request, "sec-fetch-site").strip().lower()
+
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(403, "Cross-site request rejected.")
+
+    if origin:
+        if origin.lower() == "null":
+            if sec_fetch_site in ("same-origin", "same-site"):
+                return
+            raise HTTPException(403, "Untrusted null origin rejected.")
+        parsed_origin = _parse_origin_tuple(origin)
+        if parsed_origin is None or parsed_origin not in _expected_request_origins(request):
+            raise HTTPException(403, "Cross-site origin rejected.")
+        return
+
+    if referer:
+        parsed_referer = _parse_origin_tuple(referer)
+        if parsed_referer is None or parsed_referer not in _expected_request_origins(request):
+            raise HTTPException(403, "Cross-site referer rejected.")
+
+
+def _prune_rate_map(buckets: dict[Any, list[float]], now: float, window: float) -> None:
+    """Evict expired timestamps and remove empty keys across the rate-limit bucket map."""
+    stale_keys: list[Any] = []
+    for key, timestamps in buckets.items():
+        fresh = [t for t in timestamps if now - t < window]
+        if fresh:
+            buckets[key] = fresh
+        else:
+            stale_keys.append(key)
+    for key in stale_keys:
+        buckets.pop(key, None)
+
+
+def _record_rate_entry(buckets: dict[Any, list[float]], key: Any, timestamps: list[float], max_keys: int) -> None:
+    """Record a rate-limit key at recency tail while keeping total keys bounded <= max_keys."""
+    buckets.pop(key, None)
+    while len(buckets) >= max_keys:
+        buckets.pop(next(iter(buckets)))
+    buckets[key] = timestamps
+
+
 class SharedGPUScheduler:
     """Coordinates text LLM and diffusion image generation under ZeroGPU to prevent overlapping GPU usage."""
 
@@ -182,7 +364,7 @@ class SharedGPUScheduler:
         self._jobs_lock = asyncio.Lock()
 
     async def register_job(self, request: CanonicalPhotoRequest) -> dict[str, Any]:
-        """Register a new photo job in QUEUED state with an associated cancellation event."""
+        """Register a new photo job in QUEUED state with an associated cancellation event and token."""
         job_id = request.request_id
         record = {
             "job_id": job_id,
@@ -195,16 +377,33 @@ class SharedGPUScheduler:
             "started_at": None,
             "completed_at": None,
             "cancel_event": threading.Event(),
+            "cancel_token": secrets.token_urlsafe(24),
             "result": None,
             "error": None,
             "task": None,
         }
+        terminal_values = {
+            ImageJobState.COMPLETED.value,
+            ImageJobState.FAILED.value,
+            ImageJobState.CANCELLED.value,
+        }
         async with self._jobs_lock:
+            self._jobs.pop(job_id, None)
             self._jobs[job_id] = record
-            if len(self._jobs) > 512:
-                for k in list(self._jobs.keys())[:128]:
-                    if self._jobs[k]["state"] in (ImageJobState.COMPLETED, ImageJobState.FAILED, ImageJobState.CANCELLED):
-                        self._jobs.pop(k, None)
+            if len(self._jobs) > _MAX_SCHEDULER_JOBS:
+                terminal_keys = [
+                    k
+                    for k, v in self._jobs.items()
+                    if k != job_id
+                    and (getattr(v.get("state"), "value", v.get("state")) in terminal_values)
+                ]
+                for k in terminal_keys:
+                    self._jobs.pop(k, None)
+                while len(self._jobs) > _MAX_SCHEDULER_JOBS:
+                    evict_key = next((k for k in self._jobs if k != job_id), None)
+                    if evict_key is None:
+                        break
+                    self._jobs.pop(evict_key, None)
         return record
 
     async def get_job_status(self, job_id_or_request_id: str) -> dict[str, Any] | None:
@@ -231,11 +430,12 @@ class SharedGPUScheduler:
                 }
                 if record.get("result"):
                     res.update(record["result"])
+                res.pop("cancel_token", None)
                 return res
         return None
 
-    async def cancel_job(self, job_id_or_request_id: str) -> dict[str, Any]:
-        """Signal cancellation for a queued or running job."""
+    async def cancel_job(self, job_id_or_request_id: str, cancel_token: str | None = None) -> dict[str, Any]:
+        """Signal cancellation for a queued or running job, verifying cancel_token if provided."""
         clean_id = job_id_or_request_id.strip()
         async with self._jobs_lock:
             record = self._jobs.get(clean_id)
@@ -245,6 +445,18 @@ class SharedGPUScheduler:
                         record = r
                         break
             if record:
+                if cancel_token is not None:
+                    expected_token = record.get("cancel_token") or ""
+                    if (
+                        not expected_token
+                        or not isinstance(cancel_token, str)
+                        or not secrets.compare_digest(expected_token, cancel_token)
+                    ):
+                        return {
+                            "status": "UNAUTHORIZED",
+                            "job_id": record["job_id"],
+                            "request_id": record["request_id"],
+                        }
                 record["cancel_event"].set()
                 if record["state"] in (ImageJobState.QUEUED, ImageJobState.RUNNING):
                     record["state"] = ImageJobState.CANCELLED
@@ -339,10 +551,12 @@ class SharedGPUScheduler:
                     record["state"] = ImageJobState.COMPLETED
                     record["status"] = ImageJobState.COMPLETED.value
                     record["completed_at"] = time.time()
-                    res["job_id"] = record["job_id"]
-                    res["status"] = ImageJobState.COMPLETED.value
-                    record["result"] = res
-                    return res
+                    result_copy = dict(res)
+                    result_copy["job_id"] = record["job_id"]
+                    result_copy["status"] = ImageJobState.COMPLETED.value
+                    result_copy.pop("cancel_token", None)
+                    record["result"] = result_copy
+                    return {**result_copy, "cancel_token": record["cancel_token"]}
                 except Exception as exc:
                     if cancel_event.is_set():
                         record["state"] = ImageJobState.CANCELLED
@@ -363,6 +577,7 @@ class SharedGPUScheduler:
                 "state": ImageJobState.QUEUED.value,
                 "job_id": record["job_id"],
                 "request_id": record["request_id"],
+                "cancel_token": record["cancel_token"],
             }
 
 
@@ -385,8 +600,10 @@ def create_app(
 
     # Shared asynchronous GPU execution gate preventing any concurrent CUDA dispatch
     gpu_gate = asyncio.Lock()
-    rate_limits: dict[str, list[float]] = {}
+    session_rate_limits: dict[tuple[str, str], list[float]] = {}
+    ip_rate_limits: dict[str, list[float]] = {}
     rate_lock = asyncio.Lock()
+    app.state.rate_limit_maps = (session_rate_limits, ip_rate_limits)
     scheduler = SharedGPUScheduler(image_backend=image_backend, gpu_lock=gpu_gate)
 
     def _dispatch_image(scene: str = "", user_name: str = "", request_id: str = "", is_selfie: bool | None = None, session_id: str = "", **kwargs: Any):
@@ -441,8 +658,28 @@ def create_app(
         return JSONResponse({"status": "NOT_FOUND"}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/image/cancel/{job_id}")
-    async def cancel_image(job_id: str):
-        cancel_info = await scheduler.cancel_job(job_id)
+    async def cancel_image(job_id: str, request: Request, cancel_token: str = ""):
+        _validate_request_origin(request)
+        header_token = _get_header(request, "x-cancel-token").strip()
+        query_token = (cancel_token or "").strip()
+        body_token = ""
+        if not header_token and not query_token:
+            raw_body = await request.body()
+            if raw_body:
+                try:
+                    payload = json.loads(raw_body)
+                except (ValueError, TypeError):
+                    payload = None
+                if isinstance(payload, dict):
+                    raw_tok = payload.get("cancel_token")
+                    if isinstance(raw_tok, str):
+                        body_token = raw_tok.strip()
+        provided_token = header_token or query_token or body_token
+        if not provided_token:
+            raise HTTPException(403, "Missing or invalid cancel token.")
+        cancel_info = await scheduler.cancel_job(job_id, cancel_token=provided_token)
+        if cancel_info.get("status") != ImageJobState.CANCELLED.value:
+            raise HTTPException(403, "Missing or invalid cancel token.")
         return JSONResponse(cancel_info, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/image/config")
@@ -568,16 +805,29 @@ def create_app(
                     closer = asyncio.create_task(asyncio.to_thread(iterator.close))
                     await _join_thread_task(closer)
 
-    async def _run_image_request(body: ImageRequest) -> dict[str, Any]:
-        """Shared rate-limited, scheduler-managed image generation helper for Gradio API and REST."""
+    async def _enforce_rate_limits(client_ip: str, clean_session: str) -> None:
         now = time.time()
-        client_key = body.session_id.strip() or "anonymous"
+        window = _env_float("SHRUTI_RATE_LIMIT_WINDOW", _DEFAULT_RATE_LIMIT_WINDOW)
+        session_limit = _env_int("SHRUTI_RATE_LIMIT_SESSION", _DEFAULT_RATE_LIMIT_SESSION)
+        ip_limit = _env_int("SHRUTI_RATE_LIMIT_IP", _DEFAULT_RATE_LIMIT_IP)
+        session_key = (client_ip, clean_session)
         async with rate_lock:
-            timestamps = [t for t in rate_limits.get(client_key, []) if now - t < 60.0]
-            if len(timestamps) >= 5:
+            _prune_rate_map(session_rate_limits, now, window)
+            _prune_rate_map(ip_rate_limits, now, window)
+            session_ts = session_rate_limits.get(session_key, [])
+            ip_ts = ip_rate_limits.get(client_ip, [])
+            if len(session_ts) >= session_limit or len(ip_ts) >= ip_limit:
                 raise HTTPException(429, "Rate limit exceeded. Please wait a moment before requesting another photo.")
-            timestamps.append(now)
-            rate_limits[client_key] = timestamps
+            session_ts.append(now)
+            ip_ts.append(now)
+            _record_rate_entry(session_rate_limits, session_key, session_ts, _MAX_RATE_LIMIT_KEYS)
+            _record_rate_entry(ip_rate_limits, client_ip, ip_ts, _MAX_RATE_LIMIT_KEYS)
+
+    async def _run_image_request(body: ImageRequest, request: Any = None) -> dict[str, Any]:
+        """Shared rate-limited, scheduler-managed image generation helper for Gradio API and REST."""
+        client_ip = _extract_client_ip(request)
+        clean_session = body.session_id.strip() or "anonymous"
+        await _enforce_rate_limits(client_ip, clean_session)
 
         orig_instr = body.original_user_instruction.strip() or body.scene.strip()
         is_selfie = body.is_selfie
@@ -614,6 +864,7 @@ def create_app(
         is_selfie: bool | None = None,
         session_id: str = "",
         original_user_instruction: str = "",
+        request: gr.Request = None,
     ) -> dict:
         """Gradio queue-managed on-demand image generation endpoint (carries HF ZeroGPU iframe auth)."""
         try:
@@ -625,7 +876,8 @@ def create_app(
                     is_selfie=is_selfie,
                     session_id=session_id,
                     original_user_instruction=original_user_instruction,
-                )
+                ),
+                request=request,
             )
         except HTTPException as http_err:
             raise gr.Error(str(http_err.detail)) from http_err
@@ -634,9 +886,10 @@ def create_app(
             raise gr.Error(f"Image generation failed: {err}") from err
 
     @app.post("/api/image")
-    async def generate_image(body: ImageRequest):
+    async def generate_image(body: ImageRequest, request: Request):
+        _validate_request_origin(request)
         try:
-            result = await _run_image_request(body)
+            result = await _run_image_request(body, request=request)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except HTTPException:
             raise

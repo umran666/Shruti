@@ -1,9 +1,12 @@
 import asyncio
+import os
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import gradio as gr
 from fastapi.testclient import TestClient
 
 from server import create_app
@@ -337,6 +340,281 @@ class ServerTests(unittest.TestCase):
         self.assertIn('os.environ.get("IMAGE_PROVIDER", "moss")', src)
         legacy_name = "lust" + "ify"
         self.assertNotIn(legacy_name, src.lower())
+
+    def test_dual_window_rate_limit_blocks_rotated_sessions_and_gradio_endpoint(self):
+        class FastMockImageService:
+            status = {"provider": "moss"}
+
+            def generate(self, scene="", user_name="", request_id="", **kwargs):
+                return {
+                    "image_id": request_id or "m1",
+                    "url": f"/api/image/view/{request_id or 'm1'}?token=tok",
+                    "caption": f"ok {user_name}",
+                }
+
+        app = create_app(image_service=FastMockImageService())
+        img_fn, opts = app._deferred_apis[1]
+        self.assertEqual(opts["api_name"], "generate_image")
+
+        with TestClient(app) as client:
+            # 6 distinct sessions across HTTP /api/image from rightmost XFF 9.9.9.9
+            for i in range(6):
+                resp = client.post(
+                    "/api/image",
+                    headers={"X-Forwarded-For": "1.2.3.4, 9.9.9.9"},
+                    json={"scene": f"s{i}", "session_id": f"rot_http_{i}", "request_id": f"r_http_{i}"},
+                )
+                self.assertEqual(resp.status_code, 200, f"HTTP call {i+1} failed: {resp.text}")
+
+            # 6 more distinct sessions across Gradio @app.api(name="generate_image") from same rightmost IP 9.9.9.9
+            for i in range(6):
+                gr_req = gr.Request(
+                    headers={"X-Forwarded-For": "5.6.7.8, 9.9.9.9"},
+                    client={"host": "127.0.0.1"},
+                )
+                res = asyncio.run(
+                    img_fn(
+                        scene=f"g{i}",
+                        user_name="Alex",
+                        request_id=f"r_gr_{i}",
+                        session_id=f"rot_gr_{i}",
+                        request=gr_req,
+                    )
+                )
+                self.assertIn("url", res)
+
+            # 13th call with brand-new session_id from 9.9.9.9 must be blocked on HTTP (429) and Gradio (gr.Error)
+            resp13 = client.post(
+                "/api/image",
+                headers={"X-Forwarded-For": "11.22.33.44, 9.9.9.9"},
+                json={"scene": "blocked", "session_id": "rot_new_http", "request_id": "r_http_13"},
+            )
+            self.assertEqual(resp13.status_code, 429)
+
+            gr_req13 = gr.Request(
+                headers={"X-Forwarded-For": "11.22.33.44, 9.9.9.9"},
+                client={"host": "127.0.0.1"},
+            )
+            with self.assertRaises(gr.Error):
+                asyncio.run(
+                    img_fn(
+                        scene="blocked",
+                        user_name="Alex",
+                        request_id="r_gr_13",
+                        session_id="rot_new_gr",
+                        request=gr_req13,
+                    )
+                )
+
+            # Spoofed leftmost 9.9.9.9 with fresh rightmost 8.8.8.8 must NOT be blocked
+            resp_other_ip = client.post(
+                "/api/image",
+                headers={"X-Forwarded-For": "9.9.9.9, 8.8.8.8"},
+                json={"scene": "allowed", "session_id": "rot_other_ip", "request_id": "r_other_1"},
+            )
+            self.assertEqual(resp_other_ip.status_code, 200)
+
+            # Per-session window (5) on Gradio endpoint from dedicated IP 7.7.7.7
+            for i in range(5):
+                gr_req_s = gr.Request(headers={"X-Forwarded-For": "7.7.7.7"}, client={"host": "127.0.0.1"})
+                res_s = asyncio.run(
+                    img_fn(scene="s", user_name="Alex", request_id=f"gr_s_{i}", session_id="gr_sess_cap", request=gr_req_s)
+                )
+                self.assertIn("url", res_s)
+            with self.assertRaises(gr.Error):
+                gr_req_s6 = gr.Request(headers={"X-Forwarded-For": "7.7.7.7"}, client={"host": "127.0.0.1"})
+                asyncio.run(
+                    img_fn(scene="s", user_name="Alex", request_id="gr_s_6", session_id="gr_sess_cap", request=gr_req_s6)
+                )
+
+        # Verify stale rate-limit keys are pruned when window expires and map sizes stay <= 4096
+        with patch.dict(os.environ, {"SHRUTI_RATE_LIMIT_WINDOW": "0.05"}):
+            app_prune = create_app(image_service=FastMockImageService())
+            prune_fn, _ = app_prune._deferred_apis[1]
+
+            async def _exercise_prune():
+                for i in range(5):
+                    await prune_fn(
+                        scene="p",
+                        request_id=f"p_{i}",
+                        session_id=f"ps_{i}",
+                        request=gr.Request(headers={"X-Forwarded-For": f"10.0.0.{i+1}"}, client={"host": "127.0.0.1"}),
+                    )
+                await asyncio.sleep(0.08)
+                await prune_fn(
+                    scene="p_fresh",
+                    request_id="p_fresh",
+                    session_id="ps_fresh",
+                    request=gr.Request(headers={"X-Forwarded-For": "10.0.0.99"}, client={"host": "127.0.0.1"}),
+                )
+
+            asyncio.run(_exercise_prune())
+            session_map, ip_map = app_prune.state.rate_limit_maps
+            self.assertEqual(len(session_map), 1)
+            self.assertEqual(len(ip_map), 1)
+
+        with patch.dict(os.environ, {"SHRUTI_RATE_LIMIT_WINDOW": "60"}):
+            app_cap = create_app(image_service=FastMockImageService())
+            cap_fn, _ = app_cap._deferred_apis[1]
+
+            async def _fill_4105():
+                for i in range(4105):
+                    ip = f"10.{(i // 65536) % 256}.{(i // 256) % 256}.{i % 256}"
+                    await cap_fn(
+                        scene="cap",
+                        request_id=f"cap_{i}",
+                        session_id=f"caps_{i}",
+                        request=gr.Request(headers={"X-Forwarded-For": ip}, client={"host": "127.0.0.1"}),
+                    )
+
+            asyncio.run(_fill_4105())
+            session_map_cap, ip_map_cap = app_cap.state.rate_limit_maps
+            self.assertLessEqual(len(session_map_cap), 4096)
+            self.assertLessEqual(len(ip_map_cap), 4096)
+
+    def test_origin_and_cancel_token_guards_and_status_does_not_leak_token(self):
+        gate = threading.Event()
+        entered = threading.Event()
+
+        class ControllableImageService:
+            status = {"provider": "moss"}
+
+            def generate(self, scene="", user_name="", request_id="", **kwargs):
+                if scene == "hold":
+                    entered.set()
+                    gate.wait(timeout=2.0)
+                return {
+                    "image_id": request_id or "img_ok",
+                    "url": f"/api/image/view/{request_id or 'img_ok'}?token=cap_tok",
+                    "caption": "ok",
+                }
+
+        app = create_app(image_service=ControllableImageService())
+        with TestClient(app) as client:
+            # Cross-site Origin / Referer and untrusted Origin: null rejected with 403
+            r_evil = client.post(
+                "/api/image",
+                headers={"Origin": "https://evil.example", "X-Forwarded-For": "20.0.0.1"},
+                json={"scene": "a", "session_id": "s1"},
+            )
+            self.assertEqual(r_evil.status_code, 403)
+
+            r_ref = client.post(
+                "/api/image",
+                headers={"Referer": "https://evil.example/attack.html", "X-Forwarded-For": "20.0.0.2"},
+                json={"scene": "a", "session_id": "s1"},
+            )
+            self.assertEqual(r_ref.status_code, 403)
+
+            r_null_cross = client.post(
+                "/api/image",
+                headers={"Origin": "null", "Sec-Fetch-Site": "cross-site", "X-Forwarded-For": "20.0.0.3"},
+                json={"scene": "a", "session_id": "s1"},
+            )
+            self.assertEqual(r_null_cross.status_code, 403)
+
+            r_null_missing = client.post(
+                "/api/image",
+                headers={"Origin": "null", "X-Forwarded-For": "20.0.0.4"},
+                json={"scene": "a", "session_id": "s1"},
+            )
+            self.assertEqual(r_null_missing.status_code, 403)
+
+            # Origin: null allowed with Sec-Fetch-Site: same-origin or same-site
+            r_null_same = client.post(
+                "/api/image",
+                headers={"Origin": "null", "Sec-Fetch-Site": "same-origin", "X-Forwarded-For": "20.0.0.5"},
+                json={"scene": "a", "session_id": "s1", "request_id": "req_null_same"},
+            )
+            self.assertEqual(r_null_same.status_code, 200)
+            self.assertTrue(r_null_same.json().get("cancel_token"))
+
+            r_null_site = client.post(
+                "/api/image",
+                headers={"Origin": "null", "Sec-Fetch-Site": "same-site", "X-Forwarded-For": "20.0.0.6"},
+                json={"scene": "a", "session_id": "s2", "request_id": "req_null_site"},
+            )
+            self.assertEqual(r_null_site.status_code, 200)
+
+            # Same-origin with default ports, testserver, localhost, 127.0.0.1, and X-Forwarded-Proto
+            for idx, hdrs in enumerate([
+                {"Origin": "http://testserver", "X-Forwarded-For": "20.0.1.1"},
+                {"Origin": "http://testserver:80", "X-Forwarded-For": "20.0.2.2"},
+                {"Host": "localhost:7860", "Origin": "http://localhost:7860", "X-Forwarded-For": "20.0.3.3"},
+                {"Host": "127.0.0.1:7860", "Origin": "http://127.0.0.1:7860", "X-Forwarded-For": "20.0.4.4"},
+                {
+                    "Host": "umranz-shruti-soft-chat.hf.space",
+                    "X-Forwarded-Proto": "https",
+                    "Origin": "https://umranz-shruti-soft-chat.hf.space",
+                    "X-Forwarded-For": "20.0.5.5",
+                },
+            ]):
+                ok_r = client.post("/api/image", headers=hdrs, json={"scene": "ok", "session_id": f"orig_{idx}", "request_id": f"orig_req_{idx}"})
+                self.assertEqual(ok_r.status_code, 200, f"Header combo {hdrs} failed: {ok_r.text}")
+
+            # Status endpoint must never leak cancel_token
+            st_completed = client.get("/api/image/status/req_null_same")
+            self.assertEqual(st_completed.status_code, 200)
+            self.assertNotIn("cancel_token", st_completed.json())
+
+            # Async queued job: test status non-leak, origin check on cancel, missing/wrong token 403, valid token 200
+            q_resp = client.post(
+                "/api/image",
+                headers={"X-Forwarded-For": "20.0.6.1"},
+                json={"scene": "hold", "session_id": "s_cancel", "request_id": "req_hold_1", "wait": False},
+            )
+            self.assertEqual(q_resp.status_code, 200)
+            q_data = q_resp.json()
+            cancel_tok = q_data.get("cancel_token")
+            self.assertTrue(cancel_tok)
+
+            st_queued = client.get("/api/image/status/req_hold_1")
+            self.assertEqual(st_queued.status_code, 200)
+            self.assertNotIn("cancel_token", st_queued.json())
+
+            # Cancel guards
+            self.assertEqual(
+                client.post(
+                    "/api/image/cancel/req_hold_1",
+                    headers={"Origin": "https://evil.example", "X-Cancel-Token": cancel_tok},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(client.post("/api/image/cancel/req_hold_1").status_code, 403)
+            self.assertEqual(client.post("/api/image/cancel/req_hold_1?cancel_token=wrong_tok").status_code, 403)
+            self.assertEqual(
+                client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": "wrong_tok"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post("/api/image/cancel/req_hold_1", json={"cancel_token": "wrong_tok"}).status_code,
+                403,
+            )
+
+            # Valid cancel via X-Cancel-Token
+            c_ok1 = client.post("/api/image/cancel/req_hold_1", headers={"X-Cancel-Token": cancel_tok})
+            self.assertEqual(c_ok1.status_code, 200)
+            self.assertEqual(c_ok1.json()["status"], "CANCELLED")
+            gate.set()
+
+            # Valid cancel via JSON body and query param
+            q2 = client.post(
+                "/api/image",
+                headers={"X-Forwarded-For": "20.0.6.2"},
+                json={"scene": "a", "session_id": "s_c2", "request_id": "req_c2", "wait": False},
+            ).json()
+            c_ok2 = client.post("/api/image/cancel/req_c2", json={"cancel_token": q2["cancel_token"]})
+            self.assertEqual(c_ok2.status_code, 200)
+            self.assertEqual(c_ok2.json()["status"], "CANCELLED")
+
+            q3 = client.post(
+                "/api/image",
+                headers={"X-Forwarded-For": "20.0.6.3"},
+                json={"scene": "a", "session_id": "s_c3", "request_id": "req_c3", "wait": False},
+            ).json()
+            c_ok3 = client.post(f"/api/image/cancel/req_c3?cancel_token={q3['cancel_token']}")
+            self.assertEqual(c_ok3.status_code, 200)
+            self.assertEqual(c_ok3.json()["status"], "CANCELLED")
 
 
 if __name__ == "__main__":

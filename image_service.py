@@ -209,8 +209,8 @@ class ImageService:
             if cache_key in self._cache:
                 LOGGER.info("Returning cached image result for key: %s", cache_key)
                 return dict(self._cache[cache_key])
+            self.call_count += 1
 
-        self.call_count += 1
         full_prompt = build_prompt(scene, is_selfie=is_selfie)
         caption = self._build_caption(scene, user_name)
 

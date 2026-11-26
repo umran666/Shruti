@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -139,6 +140,80 @@ class TestImageService(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=RuntimeError("Network down")):
             with self.assertRaises(RuntimeError):
                 service.generate("a sunny day")
+
+    def test_concurrent_generate_increments_call_count_safely(self):
+        config = ImageConfig(
+            provider="custom",
+            api_url="https://custom-api.example.com/v1/images",
+            fallback_enabled=False,
+        )
+        service = ImageService(config)
+
+        class _CountingLock:
+            def __init__(self, real_lock):
+                self._real = real_lock
+
+            def __enter__(self):
+                return self._real.__enter__()
+
+            def __exit__(self, *args):
+                return self._real.__exit__(*args)
+
+            def locked(self):
+                return self._real.locked()
+
+        observed_lock_states = []
+        n_threads = 40
+        barrier = threading.Barrier(n_threads)
+        errors = []
+        results = []
+
+        def fake_urlopen(*args, **kwargs):
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = b'{"data": [{"url": "https://cdn.example.com/p.jpg"}]}'
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        # Also assert call_count cannot be observed changing without holding _cache_lock
+        real_lock = service._cache_lock
+        service._cache_lock = _CountingLock(real_lock)
+        orig_setattr = ImageService.__setattr__
+
+        def checked_setattr(self_obj, name, value):
+            if self_obj is service and name == "call_count" and value > 0:
+                observed_lock_states.append(real_lock.locked())
+            return orig_setattr(self_obj, name, value)
+
+        prev_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                with patch.object(ImageService, "__setattr__", checked_setattr):
+                    def worker(idx):
+                        try:
+                            barrier.wait(timeout=5.0)
+                            res = service.generate(
+                                scene=f"scene {idx}",
+                                request_id=f"conc_req_{idx}",
+                                session_id="conc_sess",
+                            )
+                            results.append(res)
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+        finally:
+            sys.setswitchinterval(prev_interval)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), n_threads)
+        self.assertEqual(service.call_count, n_threads)
+        self.assertEqual(len(observed_lock_states), n_threads)
+        self.assertTrue(all(observed_lock_states), f"call_count incremented without _cache_lock held: {observed_lock_states}")
 
 
 if __name__ == "__main__":
