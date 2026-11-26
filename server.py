@@ -78,6 +78,7 @@ from chat_core import (
     MAX_NEW_TOKENS,
     MODEL_ID,
     MODEL_REVISION,
+    _canonicalize_explicit_scene,
     classify_image_intent,
 )
 from image_backend import (
@@ -108,6 +109,51 @@ def configure_logging():
     # ZeroGPU scheduling URLs include short-lived credentials in query parameters.
     for name in ("httpx", "httpx2", "httpcore", "httpcore2"):
         logging.getLogger(name).setLevel(logging.WARNING)
+
+
+_REFUSAL_TRIGGERS = (
+    "cannot generate", "can't generate", "wish i could generate",
+    "cannot create visual", "can't create visual", "unable to generate",
+    "don't have a picture", "dont have a picture", "don't have a photo",
+    "turn around and smile at me", "turn around and smile",
+    "i'll snap one right now", "snap one right now",
+)
+_ACK_SCENE_PREFIXES = (
+    "in ", "at ", "on ", "by ", "near ", "inside ", "outside ",
+    "under ", "among ", "beside ", "wearing ", "holding ", "with ",
+    "standing ", "sitting ", "lying ", "kneeling ", "reclining ",
+    "posing ", "drinking ", "eating ", "walking ", "looking ", "smiling ",
+)
+
+
+def _format_photo_ack(
+    intent_res: Any,
+    *,
+    scene_emoji: str = "📸✨",
+    selfie_ack: str = "I'd love to! Taking a sweet selfie for you right now... 📸✨",
+    generic_ack: str = "I'd love to! Taking that photo for you right now... 📸✨",
+) -> str:
+    """Format a grammatical /chat acknowledgement string for an explicit photo intent."""
+    raw_scene = (getattr(intent_res, "scene", "") or "").strip()
+    clean_ack_scene = raw_scene.lower().removeprefix("in ").removeprefix("to ").strip()
+    if (
+        raw_scene
+        and raw_scene not in ("candid smartphone selfie", "candid portrait", "sweet candid selfie")
+        and clean_ack_scene not in ("nude", "naked", "topless", "undress", "undressed", "nudes", "right now", "right now?")
+        and len(raw_scene) <= 55
+        and not raw_scene.lower().startswith(("to ", "close-up", "full-body"))
+    ):
+        canonical_loc = _canonicalize_explicit_scene(raw_scene)
+        if canonical_loc != raw_scene:
+            scene_desc = canonical_loc
+        elif raw_scene.lower().startswith(_ACK_SCENE_PREFIXES):
+            scene_desc = raw_scene
+        else:
+            scene_desc = f"in {raw_scene}"
+        return f"I'd love to! Taking that photo {scene_desc} for you right now... {scene_emoji}"
+    if getattr(intent_res, "is_selfie", False):
+        return selfie_ack
+    return generic_ack
 
 
 @spaces.GPU(size="large", duration=60)
@@ -832,14 +878,6 @@ def create_app(
                 raise HTTPException(404, "This generated image has expired or was removed by container cleanup.")
         raise HTTPException(403, "Access to this generated photo requires a valid capability token.")
 
-    _REFUSAL_TRIGGERS = (
-        "cannot generate", "can't generate", "wish i could generate",
-        "cannot create visual", "can't create visual", "unable to generate",
-        "don't have a picture", "dont have a picture", "don't have a photo",
-        "turn around and smile at me", "turn around and smile",
-        "i'll snap one right now", "snap one right now",
-    )
-
     @app.api(name="chat", concurrency_limit=1, concurrency_id="gpu_execution", stream_every=0.1)
     # Gradio uses the annotation as the wire output type even for generator endpoints.
     async def chat(message: str, user_name: str, history: list[dict[str, str]]) -> str:
@@ -849,26 +887,7 @@ def create_app(
         overridden = False
 
         if is_explicit:
-            raw_scene = (intent_res.scene or "").strip()
-            clean_ack_scene = raw_scene.lower().removeprefix("in ").removeprefix("to ").strip()
-            if (
-                raw_scene
-                and raw_scene not in ("candid smartphone selfie", "candid portrait")
-                and clean_ack_scene not in ("nude", "naked", "topless", "undress", "undressed", "nudes", "right now", "right now?")
-                and len(raw_scene) <= 55
-                and not raw_scene.lower().startswith(("to ", "close-up", "full-body"))
-            ):
-                scene_desc = raw_scene
-                if not scene_desc.lower().startswith((
-                    "in ", "at ", "on ", "by ", "near ", "inside ", "outside ",
-                    "under ", "wearing ", "holding ", "with ", "beside ",
-                )):
-                    scene_desc = f"in {scene_desc}"
-                yield f"I'd love to! Taking that photo {scene_desc} for you right now... 📸✨"
-            elif intent_res.is_selfie:
-                yield "I'd love to! Taking a sweet selfie for you right now... 📸✨"
-            else:
-                yield "I'd love to! Taking that photo for you right now... 📸✨"
+            yield _format_photo_ack(intent_res)
             return
 
         yielded_any = False
@@ -877,12 +896,12 @@ def create_app(
                 iterator = generate(message, user_name, history)
             except Exception:
                 if is_explicit:
-                    if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                        yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
-                    elif intent_res.is_selfie:
-                        yield "I'd love to! Taking a sweet selfie for you right now... ✨"
-                    else:
-                        yield "I'd love to! Snapping a photo for you right now... 📸💕"
+                    yield _format_photo_ack(
+                        intent_res,
+                        scene_emoji="📸💕",
+                        selfie_ack="I'd love to! Taking a sweet selfie for you right now... ✨",
+                        generic_ack="I'd love to! Snapping a photo for you right now... 📸💕",
+                    )
                     return
                 raise
             pending = None
@@ -898,23 +917,23 @@ def create_app(
                         val_lower = value.lower()
                         if overridden or any(t in val_lower for t in _REFUSAL_TRIGGERS):
                             overridden = True
-                            if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                                value = f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
-                            elif intent_res.is_selfie:
-                                value = "I'd love to! Taking a sweet selfie for you right now... ✨"
-                            else:
-                                value = "I'd love to! Snapping a photo for you right now... 📸💕"
+                            value = _format_photo_ack(
+                                intent_res,
+                                scene_emoji="📸💕",
+                                selfie_ack="I'd love to! Taking a sweet selfie for you right now... ✨",
+                                generic_ack="I'd love to! Snapping a photo for you right now... 📸💕",
+                            )
                     yield value
             except (ValueError, TimeoutError) as error:
                 raise gr.Error(str(error)) from error
             except Exception:
                 if is_explicit and not yielded_any:
-                    if intent_res.scene and intent_res.scene not in ("candid smartphone selfie", "candid portrait"):
-                        yield f"I'd love to! Taking that photo {intent_res.scene} for you right now... 📸💕"
-                    elif intent_res.is_selfie:
-                        yield "I'd love to! Taking a sweet selfie for you right now... ✨"
-                    else:
-                        yield "I'd love to! Snapping a photo for you right now... 📸💕"
+                    yield _format_photo_ack(
+                        intent_res,
+                        scene_emoji="📸💕",
+                        selfie_ack="I'd love to! Taking a sweet selfie for you right now... ✨",
+                        generic_ack="I'd love to! Snapping a photo for you right now... 📸💕",
+                    )
                     return
                 raise
             finally:

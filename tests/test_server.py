@@ -178,9 +178,46 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(undress_reply, "I'd love to! Taking that photo for you right now... 📸✨")
 
         store_reply = asyncio.run(_collect("Send me a selfie picture of yours on a store"))
-        self.assertEqual(store_reply, "I'd love to! Taking that photo on a store for you right now... 📸✨")
+        self.assertEqual(store_reply, "I'd love to! Taking that photo in a retail store for you right now... 📸✨")
         self.assertNotIn("yours", store_reply.lower())
         self.assertNotIn("in on a store", store_reply.lower())
+        self.assertNotIn("in in a", store_reply.lower())
+
+        imagine_store_reply = asyncio.run(_collect("/imagine retail store"))
+        self.assertEqual(imagine_store_reply, "I'd love to! Taking that photo in a retail store for you right now... 📸✨")
+        self.assertNotIn("in retail store", imagine_store_reply.lower())
+
+        autumn_reply = asyncio.run(_collect("/imagine autumn leaves"))
+        self.assertEqual(autumn_reply, "I'd love to! Taking that photo among autumn leaves for you right now... 📸✨")
+        self.assertNotIn("in among", autumn_reply.lower())
+
+        poolside_reply = asyncio.run(_collect("/imagine poolside"))
+        self.assertEqual(poolside_reply, "I'd love to! Taking that photo by the poolside for you right now... 📸✨")
+
+        rain_reply = asyncio.run(_collect("send a picture of yourself standing in rain"))
+        self.assertEqual(rain_reply, "I'd love to! Taking that photo standing in rain for you right now... 📸✨")
+        self.assertNotIn("in standing", rain_reply.lower())
+
+        from chat_core import ImageIntent, IntentResult
+        from server import _format_photo_ack
+
+        for raw_scene, expected_fragment in (
+            ("on a store", "in a retail store"),
+            ("retail store", "in a retail store"),
+            ("in retail store", "in a retail store"),
+            ("autumn leaves", "among autumn leaves"),
+            ("poolside", "by the poolside"),
+        ):
+            fallback_ack = _format_photo_ack(
+                IntentResult(ImageIntent.EXPLICIT_SCENE, raw_scene, True, is_selfie=False),
+                scene_emoji="📸💕",
+                selfie_ack="I'd love to! Taking a sweet selfie for you right now... ✨",
+                generic_ack="I'd love to! Snapping a photo for you right now... 📸💕",
+            )
+            self.assertIn(expected_fragment, fallback_ack)
+            self.assertNotIn("in in a", fallback_ack.lower())
+            self.assertNotIn("in on a", fallback_ack.lower())
+            self.assertNotIn("in retail store", fallback_ack.lower())
 
         with TestClient(app) as client:
             intent_resp = client.post(
@@ -191,7 +228,7 @@ class ServerTests(unittest.TestCase):
             intent_data = intent_resp.json()
             self.assertTrue(intent_data["is_explicit"])
             self.assertTrue(intent_data["is_selfie"])
-            self.assertEqual(intent_data["scene"], "on a store")
+            self.assertEqual(intent_data["scene"], "in a retail store")
 
     def test_session_scoped_private_image_view_authorization(self):
         # Create a temporary dummy image file

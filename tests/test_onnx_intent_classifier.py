@@ -1,8 +1,16 @@
 """Unit tests for CPU ONNXIntentClassifier powered by Umranz/intent-classifier."""
 
+import time
+
 import pytest
 
-from chat_core import ImageIntent, ONNXIntentClassifier, classify_image_intent
+from chat_core import (
+    _MAX_INTENT_CHARS,
+    ImageIntent,
+    ONNXIntentClassifier,
+    _format_location_phrase,
+    classify_image_intent,
+)
 
 
 @pytest.fixture(scope="module")
@@ -122,10 +130,70 @@ def test_store_selfie_and_contextual_pronoun_scene_extraction(classifier):
     store_selfie = classify_image_intent("Send me a selfie picture of yours on a store")
     assert store_selfie.is_explicit is True
     assert store_selfie.is_selfie is True
-    assert store_selfie.scene == "on a store"
+    assert store_selfie.scene == "in a retail store"
     assert "yours" not in store_selfie.scene.lower()
 
     keep_yours = classify_image_intent("Send me a photo of you holding a mug like yours in a garden")
     assert keep_yours.is_explicit is True
     assert keep_yours.is_selfie is False
     assert "like yours" in keep_yours.scene.lower()
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("retail store", "in a retail store"),
+        ("grocery store", "in a grocery store"),
+        ("shopping mall", "in a shopping mall"),
+        ("office meeting room", "in an office meeting room"),
+        ("cozy bedroom", "in a cozy bedroom"),
+        ("library", "in a library"),
+        ("cafe", "at a cafe"),
+        ("kitchen", "in a kitchen"),
+        ("gym", "in a gym"),
+        ("car interior", "in a car interior"),
+        ("studio", "in a studio"),
+        ("poolside", "by the poolside"),
+        ("autumn leaves", "among autumn leaves"),
+        ("in a botanical garden", "in a botanical garden"),
+    ],
+)
+def test_format_location_phrase_articles_and_prepositions(location, expected):
+    assert _format_location_phrase(location) == expected
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "I need to print out some photos from my family vacation.",
+        "I saw a photo exhibition today",
+        "The photo album from high school is full of memories.",
+        "Someone accidentally broke the photo glass.",
+        "My friend is a professional photographer.",
+        "Photography is a really cool hobby to have.",
+        "camera settings",
+    ],
+)
+def test_personal_and_archival_photo_mentions_return_none(classifier, msg):
+    label, _ = classifier.classify(msg)
+    assert label == "TEXT_CHAT"
+    res = classify_image_intent(msg)
+    assert res.is_explicit is False
+    assert res.intent == ImageIntent.NONE
+
+
+def test_input_capped_at_2000_chars(classifier):
+    assert _MAX_INTENT_CHARS == 2000
+    padded_chat = ("hello how are you " * 200) + " send me a selfie"
+    assert len(padded_chat) > 2000
+    label, _ = classifier.classify(padded_chat)
+    assert label == "TEXT_CHAT"
+    res_capped = classify_image_intent(padded_chat)
+    assert res_capped.is_explicit is False
+    assert res_capped.intent == ImageIntent.NONE
+
+    t0 = time.perf_counter()
+    res_fast = classify_image_intent("please send a photo " + ("very " * 2000) + "cozy bedroom")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.10
+    assert res_fast.is_explicit is True

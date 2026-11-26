@@ -95,6 +95,25 @@ class IntentResult:
     is_selfie: bool = True
 
 
+_MAX_INTENT_CHARS = 2000
+_USER_OWN_PHOTO_RE = re.compile(
+    r"\b(?:"
+    r"i took (?:a |some )?(?:photo|picture|pic|selfie)s?"
+    r"|(?:my|our|their|his|her) (?:photo|picture|pic)s? of"
+    r"|photo (?:frame|album|glass|exhibition)s?"
+    r"|photographers?|photography"
+    r"|camera settings?"
+    r"|print(?: out)? (?:some |a few |the |my |these |those )?(?:photo|picture|pic)s?"
+    r"|(?:photo|picture|pic)s? from (?:my|our|his|her|their|the|a) \w+"
+    r"|in a photo"
+    r"|i saw (?:some |a few |the )?(?:photo|picture|pic)s? of (?:my|our|his|her|their|a|the)"
+    r"|(?:photo|picture|pic)s? of (?:my|our|his|her|their|a|the) "
+    r"(?:dog|cat|pet|house|home|trip|vacation|holiday|food|family|friend|friends|sunset|sunrise|car|wedding|party)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 class ONNXIntentClassifier:
     """CPU-only ONNX intent classifier powered by Umranz/intent-classifier."""
 
@@ -111,10 +130,7 @@ class ONNXIntentClassifier:
         r"tasveer\w*|tasvir\w*|bhej\w*|dikha\w*|dekh\w*)\b",
         re.IGNORECASE,
     )
-    _USER_OWN_PHOTO_RE = re.compile(
-        r"\b(?:i took a photo|my photo of|photo frame|in a photo|photos? of (?:my|a|the) (?:dog|cat|house|trip|vacation|food|family|friend|sunset))\b",
-        re.IGNORECASE,
-    )
+    _USER_OWN_PHOTO_RE = _USER_OWN_PHOTO_RE
 
     def __init__(self, model_repo: str = MODEL_REPO):
         self.model_repo = model_repo
@@ -158,11 +174,12 @@ class ONNXIntentClassifier:
 
     def classify(self, text: str) -> tuple[str, float]:
         """Classify user text into ('TEXT_CHAT', conf) or ('IMAGE_GENERATION', conf)."""
-        clean_text = (text or "").strip()
+        raw_text = (text or "")[:_MAX_INTENT_CHARS]
+        clean_text = raw_text.strip()
         if not clean_text:
             return "TEXT_CHAT", 1.0
 
-        lower = " ".join(clean_text.lower().split())
+        lower = " ".join(clean_text.replace("’", "'").lower().split())
         if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower) or _BOUNDARY.search(lower):
             return "TEXT_CHAT", 0.99
 
@@ -180,7 +197,7 @@ class ONNXIntentClassifier:
 
         if not self._initialized:
             if not self.initialize():
-                return self._fallback_classify(text)
+                return self._fallback_classify(raw_text)
 
         try:
             import numpy as np
@@ -207,18 +224,23 @@ class ONNXIntentClassifier:
                     return "TEXT_CHAT", round(max(1.0 - conf, 0.85 if not self._VISUAL_CUE_RE.search(lower) else 0.65), 4)
             return label, conf
         except Exception:
-            return self._fallback_classify(text)
+            return self._fallback_classify(raw_text)
 
     def _fallback_classify(self, text: str) -> tuple[str, float]:
         """Rule-based fallback if ONNX session fails or is unavailable."""
-        clean = (text or "").strip()
+        clean = (text or "")[:_MAX_INTENT_CHARS].strip()
         if not clean:
             return "TEXT_CHAT", 1.0
         if _CMD_SELFIE.match(clean) or _CMD_IMAGINE.match(clean):
             return "IMAGE_GENERATION", 1.0
 
-        lower = clean.lower()
-        if _PHOTO_NEGATIVE.search(lower) or _HINDI_NEGATIVE.search(lower):
+        lower = " ".join(clean.replace("’", "'").lower().split())
+        if (
+            _PHOTO_NEGATIVE.search(lower)
+            or _HINDI_NEGATIVE.search(lower)
+            or _BOUNDARY.search(lower)
+            or self._USER_OWN_PHOTO_RE.search(lower)
+        ):
             return "TEXT_CHAT", 0.95
 
         if (
@@ -320,13 +342,107 @@ _ENGLISH_EXPLICIT_SELFIE = re.compile(
     r"|\b(?:show me|let me see|wanna see|want to see|can i see) (?:your |ur )?(?:body|boobs|breasts|tits|cleavage|ass|butt|pussy|nipples|lingerie|bikini|nude|naked)\b",
     re.IGNORECASE,
 )
+_SCENE_NOUN = r"(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?"
+_SCENE_TARGET = r"(?:you|yourself|urself|yours|shruti)"
+_SCENE_CLAUSE = (
+    r"((?:in|at|on|under|with|wearing|drinking|eating|doing|to|"
+    r"standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
+)
 _EXPLICIT_SCENE_REQUEST = re.compile(
-    r"\b(?:(?:show me|send me|take|share|give me) )?(?:an? )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
-    r"|\b(?:imagine|generate|draw|create) (?:an? )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)"
-    r"|\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)",
+    r"\b(?:show me|send me|send|take|snap|share|give me|post|drop|imagine|generate|draw|create) "
+    r"(?:(?:an?|your|ur|the) )?" + _SCENE_NOUN + r"(?:\s+of\s+" + _SCENE_TARGET + r")? " + _SCENE_CLAUSE
+    + r"|\b(?:(?:an?|your|ur|the) )?" + _SCENE_NOUN + r"\s+of\s+" + _SCENE_TARGET + r" " + _SCENE_CLAUSE
+    + r"|\b(?:imagine|generate|draw|create) " + _SCENE_TARGET + r" " + _SCENE_CLAUSE,
     re.IGNORECASE,
 )
 _AMBIGUOUS_PHOTO = re.compile(r"\b(?:photo|selfie|picture|pic|snap|tasveer)s?\b", re.IGNORECASE)
+_LOCATION_PHRASES = {
+    "cafe": "at a cafe",
+    "poolside": "by the poolside",
+    "autumn leaves": "among autumn leaves",
+    "balcony": "on a balcony",
+    "city rooftop": "on a city rooftop",
+    "city street": "on a city street",
+    "beach": "at the beach",
+    "festive celebration": "at a festive celebration",
+    "scenic mountain overlook": "at a scenic mountain overlook",
+}
+_PREPOSITION_PREFIXES = (
+    "in ", "at ", "on ", "by ", "near ", "inside ", "outside ",
+    "under ", "among ", "beside ", "around ", "through ", "across ",
+    "between ", "over ", "behind ",
+)
+_DETERMINERS = {"a", "an", "the", "my", "your", "our", "their", "his", "her", "this", "that"}
+
+
+def _indefinite_article(phrase: str) -> str:
+    lower = phrase.strip().lower()
+    if re.match(r"^(?:uni(?:vers|form|que)|euro|one\b|once\b|use[ds]?\b|user\b)", lower):
+        return "a"
+    if re.match(r"^(?:[aeiou]|honest|honor|honour|hour|heir)", lower):
+        return "an"
+    return "a"
+
+
+def _format_location_phrase(location: str) -> str:
+    """Format a bare location noun phrase into an idiomatic prepositional phrase."""
+    loc = " ".join((location or "").split()).strip()
+    if not loc:
+        return ""
+    lower = loc.lower()
+    if lower.startswith(_PREPOSITION_PREFIXES):
+        return loc
+    if lower in _LOCATION_PHRASES:
+        return _LOCATION_PHRASES[lower]
+    first_word = lower.split(" ", 1)[0]
+    if first_word in _DETERMINERS:
+        return f"in {loc}"
+    return f"in {_indefinite_article(loc)} {loc}"
+
+
+def _has_explicit_request(text: str) -> bool:
+    """Return True when normalized text expresses explicit photo/selfie/portrait request intent."""
+    return bool(
+        _ENGLISH_EXPLICIT_SELFIE.search(text)
+        or _HINDI_EXPLICIT_SELFIE.search(text)
+        or _ENGLISH_EXPLICIT_PORTRAIT.search(text)
+        or _EXPLICIT_SCENE_REQUEST.search(text)
+    )
+
+
+def _canonicalize_explicit_scene(scene: str) -> str:
+    """Canonicalize simple location-only clauses (e.g. 'on a store' -> 'in a retail store')."""
+    try:
+        from image_backend import parse_structured_scene
+
+        struct = parse_structured_scene(text=scene)
+    except Exception:
+        return scene
+    if not struct.location or struct.outfit or struct.lighting or struct.residual_attributes:
+        return scene
+    formatted = _format_location_phrase(struct.location)
+    if not formatted:
+        return scene
+    words = scene.lower().split()
+    scene_prep = words[0] if words else ""
+    formatted_parts = formatted.lower().split()
+    formatted_prep = formatted_parts[0] if formatted_parts else ""
+    has_det = len(words) >= 2 and words[1] in _DETERMINERS
+    formatted_has_det = len(formatted_parts) >= 2 and formatted_parts[1] in _DETERMINERS
+    if (
+        scene_prep != formatted_prep
+        or (formatted_has_det and not has_det)
+        or struct.location in ("retail store", "grocery store", "shopping mall", "poolside", "autumn leaves")
+    ):
+        if (
+            scene_prep in ("in", "at")
+            and formatted_prep in ("in", "at")
+            and has_det
+            and struct.location not in ("retail store", "grocery store", "shopping mall")
+        ):
+            return scene
+        return formatted
+    return scene
 _PHOTO_CUE = re.compile(
     r"\[(?:PHOTO|SELFIE):\s*([^\]]+)\]|<(?:photo|selfie):\s*([^>]+)>",
     re.IGNORECASE,
@@ -353,7 +469,7 @@ def classify_image_intent(
     """
     if not isinstance(message, str):
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
-    clean = message.strip()
+    clean = message[:_MAX_INTENT_CHARS].strip()
     if not clean:
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
@@ -392,13 +508,19 @@ def classify_image_intent(
                     )
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
-    # Filter out personal user photos of other objects (e.g., 'I took a photo of sunset')
-    if _AMBIGUOUS_PHOTO.search(text):
-        if re.search(
-            r"\b(?:i took a photo|my photo of|photo frame|in a photo|photos? of (?:my|a|the) (?:dog|cat|house|trip|vacation|food|family|friend|sunset))\b",
-            text,
-        ):
-            return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
+    # Filter out personal/archival photo mentions (e.g., 'I took a photo of sunset', 'photo exhibition')
+    if _USER_OWN_PHOTO_RE.search(text):
+        return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
+
+    # Return AMBIGUOUS for bare/conversational photo nouns without explicit request intent
+    if _AMBIGUOUS_PHOTO.search(text) and not _has_explicit_request(text):
+        return IntentResult(
+            ImageIntent.AMBIGUOUS,
+            "",
+            False,
+            is_followup=False,
+            is_selfie="selfie" in text,
+        )
 
     # Pre-route via CPU ONNXIntentClassifier (Umranz/intent-classifier)
     classifier = get_intent_classifier()
@@ -414,7 +536,12 @@ def classify_image_intent(
                 or ""
             ).strip().rstrip(".?! ")
             matched_str = scene_match.group(0).lower()
-            is_selfie = "selfie" in matched_str
+            prefix_str = matched_str[: max(0, len(matched_str) - len(scene))]
+            is_selfie = (
+                ("selfie" in prefix_str or "yourself" in prefix_str or "urself" in prefix_str)
+                and "portrait" not in prefix_str
+            )
+            scene = _canonicalize_explicit_scene(scene)
             intent = ImageIntent.EXPLICIT_SELFIE if is_selfie else ImageIntent.EXPLICIT_SCENE
             return IntentResult(intent, scene, True, is_selfie=is_selfie)
 
@@ -443,7 +570,7 @@ def classify_image_intent(
             elif struct.outfit:
                 parts.append(struct.outfit)
             if struct.location:
-                parts.append(f"in {struct.location}")
+                parts.append(_format_location_phrase(struct.location))
             if struct.lighting:
                 parts.append(f"under {struct.lighting}")
             if struct.residual_attributes:
