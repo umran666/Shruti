@@ -22,12 +22,17 @@ from image_service import (
 
 class TestImageService(unittest.TestCase):
     def test_default_config_loading(self):
+        self.assertFalse(ImageConfig().fallback_enabled)
         with patch.dict(os.environ, {}, clear=True):
             config = ImageConfig.from_env()
             self.assertEqual(config.provider, "moss")
             self.assertEqual(config.model_id, MOSS_MODEL_ID)
-            self.assertTrue(config.fallback_enabled)
+            self.assertFalse(config.fallback_enabled)
             self.assertEqual(config.timeout, DEFAULT_TIMEOUT)
+
+        with patch.dict(os.environ, {"IMAGE_FALLBACK_ENABLED": "true"}, clear=True):
+            opt_in_config = ImageConfig.from_env()
+            self.assertTrue(opt_in_config.fallback_enabled)
 
     def test_provider_model_id_resolution(self):
         with patch.dict(os.environ, {"IMAGE_PROVIDER": "moss"}, clear=True):

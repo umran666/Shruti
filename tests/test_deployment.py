@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -95,6 +96,23 @@ class PublicDeploymentTests(unittest.TestCase):
             self.assertNotIn(legacy_name, p.lower(), f"Unexpected legacy file in manifest: {p}")
             self.assertNotIn(".env", p.lower(), f"Unexpected env file in manifest: {p}")
             self.assertNotIn("generated", p.split("/"), f"Unexpected generated artifact in manifest: {p}")
+
+    def test_requirements_pins_gradio_6_31_0(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        reqs = [
+            line.strip()
+            for line in (repo_root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertIn("gradio==6.31.0", reqs)
+
+    def test_live_security_script_has_no_hardcoded_tokens(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        script_text = (repo_root / "scripts" / "test_live_security.py").read_text(encoding="utf-8")
+        self.assertNotIn("XNr_ElThg", script_text)
+        self.assertNotIn("1bca53f6c", script_text)
+        self.assertIn("SHRUTI_TEST_IMAGE_ID", script_text)
+        self.assertIn("SHRUTI_TEST_TOKEN", script_text)
 
 
 if __name__ == "__main__":

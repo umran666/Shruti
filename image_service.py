@@ -80,7 +80,7 @@ class ImageConfig:
     api_key: str = ""
     api_url: str = ""
     model_id: str = MOSS_MODEL_ID
-    fallback_enabled: bool = True
+    fallback_enabled: bool = False
     timeout: int = DEFAULT_TIMEOUT
 
     @classmethod
@@ -111,8 +111,8 @@ class ImageConfig:
             else:
                 model_id = IMAGE_MODEL_ID
 
-        fallback_str = os.environ.get("IMAGE_FALLBACK_ENABLED", "true").strip().lower()
-        fallback_enabled = fallback_str not in ("0", "false", "no")
+        fallback_str = os.environ.get("IMAGE_FALLBACK_ENABLED", "false").strip().lower()
+        fallback_enabled = fallback_str in ("1", "true", "yes")
 
         return cls(
             provider=provider,

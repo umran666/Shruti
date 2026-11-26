@@ -12,3 +12,9 @@ artifacts/
 node_modules/
 static/generated/
 master_prompt.txt
+data/
+outputs/
+pytest_full.log
+scratch_live_results.json
+.agents/
+.superpowers/
