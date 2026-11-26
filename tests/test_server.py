@@ -1,5 +1,6 @@
 import asyncio
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -615,6 +616,99 @@ class ServerTests(unittest.TestCase):
             c_ok3 = client.post(f"/api/image/cancel/req_c3?cancel_token={q3['cancel_token']}")
             self.assertEqual(c_ok3.status_code, 200)
             self.assertEqual(c_ok3.json()["status"], "CANCELLED")
+
+    def test_cancel_file_isolated_by_session_id(self):
+        import server
+        from server import _cancel_flag_path, _FileCancelToken
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            priv_dir = Path(tmpdir)
+            with patch.object(server, "PRIVATE_GENERATED_DIR", priv_dir):
+                path_a = _cancel_flag_path("sessA", "req1")
+                path_b = _cancel_flag_path("sessB", "req1")
+                self.assertIsNotNone(path_a)
+                self.assertIsNotNone(path_b)
+                self.assertNotEqual(path_a, path_b)
+                self.assertTrue(path_a.name.startswith(".cancel_"))
+                self.assertEqual(len(path_a.name.removeprefix(".cancel_")), 64)
+                self.assertIsNone(_cancel_flag_path("sessA", ""))
+
+                path_a.touch()
+                tok_a = _FileCancelToken(cancel_path=path_a)
+                tok_b = _FileCancelToken(cancel_path=path_b)
+                self.assertTrue(tok_a.is_set())
+                self.assertFalse(tok_b.is_set())
+
+    def test_canonical_dispatch_omits_cancel_token_on_zerogpu_and_uses_file_flag(self):
+        import server
+        from server import _cancel_flag_path
+
+        # Ensure inspect.signature probing is gone from server.py
+        server_src = Path(server.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("inspect.signature", server_src)
+
+        captured_gpu_calls: list[dict] = []
+
+        def fake_gpu_fn(**kwargs):
+            captured_gpu_calls.append(dict(kwargs))
+            return {"image_id": "gpu1", "url": "/api/image/view/gpu1?token=t", "caption": "ok"}
+
+        # 1. _dispatch_image in SPACES_ZERO_GPU mode must call generate_image_on_gpu WITHOUT cancel_token
+        with patch.dict(os.environ, {"SPACES_ZERO_GPU": "1"}, clear=False):
+            with patch.object(server, "generate_image_on_gpu", side_effect=fake_gpu_fn):
+                app = create_app()
+                with TestClient(app) as client:
+                    resp = client.post(
+                        "/api/image",
+                        json={"scene": "garden", "session_id": "sess_gpu", "request_id": "req_gpu"},
+                    )
+                    self.assertEqual(resp.status_code, 200)
+
+        self.assertEqual(len(captured_gpu_calls), 1)
+        self.assertNotIn("cancel_token", captured_gpu_calls[0])
+        self.assertEqual(captured_gpu_calls[0]["session_id"], "sess_gpu")
+        self.assertEqual(captured_gpu_calls[0]["request_id"], "req_gpu")
+
+        # 2. Inside generate_image_on_gpu, _FileCancelToken isolates by (session_id, request_id)
+        seen_tokens: list[tuple[str, bool]] = []
+
+        class _FakeImageRuntime:
+            def generate(self, **kwargs):
+                tok = kwargs.get("cancel_token")
+                seen_tokens.append((kwargs.get("session_id", ""), bool(tok and tok.is_set())))
+                return {"image_id": "ok", "url": "/api/image/view/ok?token=t"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            priv_dir = Path(tmpdir)
+            with (
+                patch.object(server, "PRIVATE_GENERATED_DIR", priv_dir),
+                patch.object(server, "image_runtime", _FakeImageRuntime()),
+            ):
+                flag_a = _cancel_flag_path("sessA", "req1")
+                flag_a.touch()
+                server.generate_image_on_gpu(
+                    scene="beach", user_name="Alex", request_id="req1", is_selfie=True, session_id="sessA"
+                )
+                server.generate_image_on_gpu(
+                    scene="beach", user_name="Alex", request_id="req1", is_selfie=True, session_id="sessB"
+                )
+
+        self.assertEqual(seen_tokens, [("sessA", True), ("sessB", False)])
+
+        # 3. In-process image_runner receives cancel_token directly
+        runner_calls: list[dict] = []
+
+        def fake_runner(**kwargs):
+            runner_calls.append(dict(kwargs))
+            return {"image_id": "run1", "url": "/api/image/view/run1?token=t"}
+
+        app_runner = create_app(image_runner=fake_runner)
+        with TestClient(app_runner) as client:
+            r_run = client.post("/api/image", json={"scene": "cafe", "session_id": "s_run", "request_id": "req_run"})
+            self.assertEqual(r_run.status_code, 200)
+        self.assertEqual(len(runner_calls), 1)
+        self.assertIsNotNone(runner_calls[0].get("cancel_token"))
+        self.assertTrue(hasattr(runner_calls[0]["cancel_token"], "is_set"))
 
 
 if __name__ == "__main__":

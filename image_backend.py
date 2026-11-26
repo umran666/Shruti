@@ -50,6 +50,10 @@ REFERENCE_IMAGE_PATH = ROOT_DIR / "static" / "shruti_identity.png"
 FALLBACK_REFERENCE_IMAGE_PATH = ROOT_DIR / "static" / "Shruti.jpeg"
 
 
+class GenerationCancelled(RuntimeError):
+    """Raised when an image generation run is cancelled before or during execution."""
+
+
 def get_reference_image_path() -> Path | None:
     """Return active reference image path: prefer facecrop, else canonical, else fallback."""
     if REFERENCE_FACECROP_IMAGE_PATH.is_file():
@@ -1720,7 +1724,7 @@ class MockImageProvider(ImageGenerationProvider):
     ) -> tuple[Image.Image, dict[str, Any]]:
         cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
         if cancel_token and cancel_token.is_set():
-            raise RuntimeError("Diffusion generation cancelled")
+            raise GenerationCancelled("Diffusion generation cancelled")
         is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true")
         is_test = bool(os.environ.get("TESTING") or os.environ.get("CI"))
         if is_prod and not is_test:
@@ -1866,7 +1870,7 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
 
         cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
         if cancel_token and cancel_token.is_set():
-            raise RuntimeError("Diffusion generation cancelled")
+            raise GenerationCancelled("Diffusion generation cancelled")
 
         has_cuda = torch.cuda.is_available() if torch is not None else False
         if self.pipe is None:
@@ -1915,7 +1919,7 @@ class RealisticVisionV51Provider(ImageGenerationProvider):
         if cancel_token is not None:
             def _step_callback(step: int, timestep: int, *args: Any, **step_kwargs: Any):
                 if cancel_token.is_set():
-                    raise RuntimeError("Diffusion generation cancelled")
+                    raise GenerationCancelled("Diffusion generation cancelled")
                 return step_kwargs.get("callback_kwargs", {})
             call_kwargs["callback"] = _step_callback
             call_kwargs["callback_steps"] = 1
@@ -2942,7 +2946,7 @@ class MOSSImageEditPatch:
 
             for timestep in self.pipe.scheduler.timesteps:
                 if cancel_token and cancel_token.is_set():
-                    raise RuntimeError("Diffusion generation cancelled")
+                    raise GenerationCancelled("Diffusion generation cancelled")
                 pred = self.pipe.transformer(
                     latents,
                     timestep,
@@ -3252,7 +3256,7 @@ class MOSSImageProvider(ImageGenerationProvider):
 
         cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
         if cancel_token and cancel_token.is_set():
-            raise RuntimeError("Diffusion generation cancelled")
+            raise GenerationCancelled("Diffusion generation cancelled")
 
         has_cuda = torch.cuda.is_available() if torch is not None else False
         if self.pipe is None:
@@ -3406,10 +3410,22 @@ class MOSSImageProvider(ImageGenerationProvider):
                 "uncond_skip_layers": final_skip,
             }
             if cancel_token is not None and cancel_token.is_set():
-                raise RuntimeError("Diffusion generation cancelled")
-            with _torch.inference_mode():
-                output = self.pipe(**call_kwargs)
-                image = output.images[0]
+                raise GenerationCancelled("Diffusion generation cancelled")
+            scheduler = getattr(self.pipe, "scheduler", None)
+            orig_step = getattr(scheduler, "step", None) if cancel_token is not None else None
+            if callable(orig_step):
+                def _cancellable_step(*args: Any, **step_kwargs: Any):
+                    if cancel_token.is_set():
+                        raise GenerationCancelled("Diffusion generation cancelled")
+                    return orig_step(*args, **step_kwargs)
+                scheduler.step = _cancellable_step
+            try:
+                with _torch.inference_mode():
+                    output = self.pipe(**call_kwargs)
+                    image = output.images[0]
+            finally:
+                if callable(orig_step):
+                    scheduler.step = orig_step
             timing = {}
 
         effective_triggers = (
@@ -3642,7 +3658,7 @@ class QwenImage21Provider(ImageGenerationProvider):
 
         cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
         if cancel_token and cancel_token.is_set():
-            raise RuntimeError("Diffusion generation cancelled")
+            raise GenerationCancelled("Diffusion generation cancelled")
 
         has_cuda = torch.cuda.is_available() if torch is not None else False
         if self.pipe is None:
@@ -3702,7 +3718,7 @@ class QwenImage21Provider(ImageGenerationProvider):
         if cancel_token is not None:
             def _step_callback(step: int, timestep: int, *args: Any, **step_kwargs: Any):
                 if cancel_token.is_set():
-                    raise RuntimeError("Diffusion generation cancelled")
+                    raise GenerationCancelled("Diffusion generation cancelled")
                 return step_kwargs.get("callback_kwargs", {})
             call_kwargs["callback"] = _step_callback
             call_kwargs["callback_steps"] = 1
@@ -4129,7 +4145,7 @@ class ImageRuntime:
         sess_id = session_id.strip() or "default"
         cancel_token = kwargs.get("cancel_token") or kwargs.get("cancellation_token") or kwargs.get("cancel_event")
         if cancel_token and cancel_token.is_set():
-            raise RuntimeError("Diffusion generation cancelled")
+            raise GenerationCancelled("Diffusion generation cancelled")
 
         # Session-isolated Request-ID Idempotency
         cache_key = f"{sess_id}:{req_id}"
@@ -4224,6 +4240,8 @@ class ImageRuntime:
                         if extra_k in kwargs:
                             provider_kwargs[extra_k] = kwargs[extra_k]
                 image, provider_meta = self.active_provider.generate(**provider_kwargs)
+                if cancel_token and cancel_token.is_set():
+                    raise GenerationCancelled("Diffusion generation cancelled")
                 image.save(output_path, "WEBP", quality=85)
                 if not verify_image_output(output_path, min_size=MIN_VALID_IMAGE_SIZE):
                     raise RuntimeError(f"Output verification failed: {output_path} is invalid, corrupted, or <= 1024 bytes")
@@ -4286,6 +4304,9 @@ class ImageRuntime:
                 if k not in result:
                     result[k] = v
 
+            if cancel_token and cancel_token.is_set():
+                raise GenerationCancelled("Diffusion generation cancelled")
+
             with self._lock:
                 if len(self._idempotency_cache) >= 256:
                     self._idempotency_cache.pop(next(iter(self._idempotency_cache)))
@@ -4306,6 +4327,21 @@ class ImageRuntime:
                 pass
 
             return result
+        except GenerationCancelled:
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                cur = self._idempotency_cache.get(cache_key)
+                if cur and cur.get("status") in (
+                    ImageJobState.RUNNING.value,
+                    "GENERATING",
+                    ImageJobState.CANCELLED.value,
+                ):
+                    self._idempotency_cache.pop(cache_key, None)
+                self._image_registry.pop(image_id, None)
+            raise
         except Exception as exc:
             st = ImageJobState.CANCELLED.value if (cancel_token and cancel_token.is_set()) else ImageJobState.FAILED.value
             with self._lock:

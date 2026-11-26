@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 import uuid
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -690,6 +691,179 @@ class TestMilestone1EmpiricalChallenges(unittest.TestCase):
             self.assertIn("active_599", sched_active._jobs)
 
         asyncio.run(run_eviction_checks())
+
+    def test_cancel_running_job_holds_gpu_lock_until_worker_exits(self):
+        """Cancelling running job1 holds _gpu_lock until job1's worker thread exits before job2 enters."""
+        scheduler = SharedGPUScheduler()
+        job1_entered = threading.Event()
+        release_job1 = threading.Event()
+        job1_exited = threading.Event()
+        active_dispatches = 0
+        max_concurrent_dispatches = 0
+        dispatch_lock = threading.Lock()
+        created_files: list[Path] = []
+
+        def dispatch_fn(scene="", user_name="", request_id="", cancel_token=None, **kwargs):
+            nonlocal active_dispatches, max_concurrent_dispatches
+            with dispatch_lock:
+                active_dispatches += 1
+                max_concurrent_dispatches = max(max_concurrent_dispatches, active_dispatches)
+            try:
+                if request_id == "job1":
+                    job1_entered.set()
+                    release_job1.wait(timeout=3.0)
+                    return {"image_id": "job1", "status": "COMPLETED"}
+                out_path = PRIVATE_GENERATED_DIR / f"{request_id}.webp"
+                header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+                out_path.write_bytes(header + b"\x00" * 1050)
+                created_files.append(out_path)
+                return {"image_id": request_id, "status": "COMPLETED"}
+            finally:
+                if request_id == "job1":
+                    job1_exited.set()
+                with dispatch_lock:
+                    active_dispatches -= 1
+
+        async def run_scenario():
+            req1 = CanonicalPhotoRequest(
+                request_id="job1",
+                session_id="sess_lock_1",
+                original_user_instruction="photo 1",
+            )
+            req2 = CanonicalPhotoRequest(
+                request_id="job2",
+                session_id="sess_lock_2",
+                original_user_instruction="photo 2",
+            )
+
+            await scheduler.schedule_image_generation(req1, dispatch_fn, wait=False)
+            while not job1_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            # Start job2 while job1 is blocked inside worker
+            await scheduler.schedule_image_generation(req2, dispatch_fn, wait=False)
+            await asyncio.sleep(0.02)
+
+            # Cancel job1 while job1 worker is still blocked
+            cancel_res = await scheduler.cancel_job("job1")
+            self.assertEqual(cancel_res["status"], ImageJobState.CANCELLED.value)
+
+            # Give event loop several ticks; job2 MUST NOT enter while job1 has not exited
+            for _ in range(10):
+                await asyncio.sleep(0.01)
+                self.assertFalse(job1_exited.is_set())
+                self.assertEqual(max_concurrent_dispatches, 1)
+                self.assertTrue(scheduler._gpu_lock.locked())
+
+            st2_waiting = await scheduler.get_job_status("job2")
+            self.assertEqual(st2_waiting["state"], ImageJobState.QUEUED.value)
+
+            # Now release job1 worker and confirm job2 runs to COMPLETED
+            release_job1.set()
+            st2_final = None
+            for _ in range(100):
+                st2 = await scheduler.get_job_status("job2")
+                if st2 and st2.get("state") == ImageJobState.COMPLETED.value:
+                    st2_final = st2
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNotNone(st2_final, "job2 did not reach COMPLETED after job1 exited")
+            self.assertEqual(max_concurrent_dispatches, 1)
+            st1_final = await scheduler.get_job_status("job1")
+            self.assertEqual(st1_final["state"], ImageJobState.CANCELLED.value)
+
+        try:
+            asyncio.run(run_scenario())
+        finally:
+            for path in created_files:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def test_task_cancel_gradio_stop_transitions_cancelled_and_holds_lock(self):
+        """Directly cancelling awaiting task (Gradio Stop) holds lock until worker exits, sets CANCELLED, cleans flag, and allows retry."""
+        from server import _cancel_flag_path
+
+        scheduler = SharedGPUScheduler()
+        job1_entered = threading.Event()
+        release_job1 = threading.Event()
+        seen_cancel_tokens: list[bool] = []
+        created_files: list[Path] = []
+
+        def dispatch_fn(scene="", user_name="", request_id="", cancel_token=None, **kwargs):
+            if scene == "first_attempt":
+                job1_entered.set()
+                release_job1.wait(timeout=3.0)
+                seen_cancel_tokens.append(bool(cancel_token and cancel_token.is_set()))
+                return {"image_id": request_id, "status": "COMPLETED"}
+            seen_cancel_tokens.append(bool(cancel_token and cancel_token.is_set()))
+            out_path = PRIVATE_GENERATED_DIR / f"{request_id}.webp"
+            header = WEBP_RIFF_MAGIC + b"\x00\x00\x00\x00" + WEBP_FORMAT_MAGIC + b"VP8 "
+            out_path.write_bytes(header + b"\x00" * 1050)
+            created_files.append(out_path)
+            return {"image_id": request_id, "status": "COMPLETED"}
+
+        async def run_scenario():
+            sess_id = f"sess_stop_{uuid.uuid4().hex[:6]}"
+            req_id = f"req_stop_{uuid.uuid4().hex[:6]}"
+            flag_path = _cancel_flag_path(sess_id, req_id)
+            self.assertIsNotNone(flag_path)
+
+            req1 = CanonicalPhotoRequest(
+                request_id=req_id,
+                session_id=sess_id,
+                original_user_instruction="first_attempt",
+            )
+            task = asyncio.create_task(scheduler.schedule_image_generation(req1, dispatch_fn, wait=True))
+            while not job1_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            # Simulate Gradio Stop / client disconnect cancelling the awaiting coroutine directly
+            task.cancel()
+            await asyncio.sleep(0.03)
+
+            # Lock must stay held while thread is still running, and state must already be CANCELLED
+            self.assertTrue(scheduler._gpu_lock.locked())
+            self.assertFalse(task.done())
+            st_during = await scheduler.get_job_status(req_id)
+            self.assertEqual(st_during["state"], ImageJobState.CANCELLED.value)
+            self.assertIsNotNone(st_during["completed_at"])
+            self.assertTrue(flag_path.is_file())
+
+            # Release worker thread and await task cancellation completion
+            release_job1.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            self.assertFalse(scheduler._gpu_lock.locked())
+            self.assertFalse(flag_path.exists())
+            self.assertEqual(seen_cancel_tokens, [True])
+
+            st_after = await scheduler.get_job_status(req_id)
+            self.assertEqual(st_after["state"], ImageJobState.CANCELLED.value)
+            self.assertIsNotNone(st_after["completed_at"])
+
+            # Retrying the same (session_id, request_id) must complete cleanly
+            req_retry = CanonicalPhotoRequest(
+                request_id=req_id,
+                session_id=sess_id,
+                original_user_instruction="retry_attempt",
+            )
+            retry_res = await scheduler.schedule_image_generation(req_retry, dispatch_fn, wait=True)
+            self.assertEqual(retry_res["status"], ImageJobState.COMPLETED.value)
+            self.assertEqual(seen_cancel_tokens, [True, False])
+            self.assertFalse(flag_path.exists())
+
+        try:
+            asyncio.run(run_scenario())
+        finally:
+            for path in created_files:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

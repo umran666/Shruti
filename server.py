@@ -30,7 +30,7 @@ except (ImportError, OSError):
     pass
 
 import asyncio
-import inspect
+import hashlib
 import json
 import logging
 import os
@@ -82,6 +82,7 @@ from chat_core import (
 )
 from image_backend import (
     CanonicalPhotoRequest,
+    GenerationCancelled,
     ImageJobState,
     PRIVATE_GENERATED_DIR,
     StructuredScene,
@@ -116,6 +117,50 @@ def generate_on_gpu(message: str, user_name: str, history: list[dict[str, str]])
     yield from runtime.stream(message, user_name, history)
 
 
+def _cancel_flag_path(session_id: str, request_id: str) -> Path | None:
+    """Return deterministic hashed cancel flag path under PRIVATE_GENERATED_DIR, or None if request_id is empty."""
+    clean_req = (request_id or "").strip()
+    if not clean_req:
+        return None
+    clean_sess = (session_id or "").strip() or "default"
+    digest = hashlib.sha256(f"{clean_sess}\0{clean_req}".encode("utf-8")).hexdigest()
+    return PRIVATE_GENERATED_DIR / f".cancel_{digest}"
+
+
+def _touch_cancel_flag(cancel_path: Path | None) -> None:
+    if cancel_path is None:
+        return
+    try:
+        cancel_path.parent.mkdir(parents=True, exist_ok=True)
+        cancel_path.touch(exist_ok=True)
+    except OSError:
+        LOGGER.debug("Could not write cancel flag %s", cancel_path, exc_info=True)
+
+
+def _clear_cancel_flag(cancel_path: Path | None) -> None:
+    if cancel_path is None:
+        return
+    try:
+        cancel_path.unlink(missing_ok=True)
+    except OSError:
+        LOGGER.debug("Could not unlink cancel flag %s", cancel_path, exc_info=True)
+
+
+class _FileCancelToken:
+    """Local cancel token checking an optional threading.Event and/or hashed filesystem flag."""
+
+    def __init__(self, event: threading.Event | None = None, cancel_path: Path | None = None):
+        self._event = event
+        self._cancel_path = cancel_path
+
+    def is_set(self) -> bool:
+        if self._event is not None and self._event.is_set():
+            return True
+        if self._cancel_path is not None and self._cancel_path.is_file():
+            return True
+        return False
+
+
 @spaces.GPU(size="large", duration=120)
 def generate_image_on_gpu(
     scene: str,
@@ -135,8 +180,17 @@ def generate_image_on_gpu(
             raise RuntimeError(f"The image model could not be loaded: {err}") from err
     if image_runtime is None:
         raise RuntimeError("The image model is not loaded.")
+    cancel_token = kwargs.pop("cancel_token", None) or _FileCancelToken(
+        cancel_path=_cancel_flag_path(session_id, request_id)
+    )
     return image_runtime.generate(
-        scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs
+        scene=scene,
+        user_name=user_name,
+        request_id=request_id,
+        is_selfie=is_selfie,
+        session_id=session_id,
+        cancel_token=cancel_token,
+        **kwargs,
     )
 
 
@@ -366,6 +420,7 @@ class SharedGPUScheduler:
     async def register_job(self, request: CanonicalPhotoRequest) -> dict[str, Any]:
         """Register a new photo job in QUEUED state with an associated cancellation event and token."""
         job_id = request.request_id
+        cancel_path = _cancel_flag_path(request.session_id, request.request_id)
         record = {
             "job_id": job_id,
             "request_id": request.request_id,
@@ -377,6 +432,7 @@ class SharedGPUScheduler:
             "started_at": None,
             "completed_at": None,
             "cancel_event": threading.Event(),
+            "cancel_path": cancel_path,
             "cancel_token": secrets.token_urlsafe(24),
             "result": None,
             "error": None,
@@ -388,6 +444,7 @@ class SharedGPUScheduler:
             ImageJobState.CANCELLED.value,
         }
         async with self._jobs_lock:
+            _clear_cancel_flag(cancel_path)
             self._jobs.pop(job_id, None)
             self._jobs[job_id] = record
             if len(self._jobs) > _MAX_SCHEDULER_JOBS:
@@ -458,9 +515,11 @@ class SharedGPUScheduler:
                             "request_id": record["request_id"],
                         }
                 record["cancel_event"].set()
+                _touch_cancel_flag(record.get("cancel_path"))
                 if record["state"] in (ImageJobState.QUEUED, ImageJobState.RUNNING):
                     record["state"] = ImageJobState.CANCELLED
                     record["status"] = ImageJobState.CANCELLED.value
+                    record["completed_at"] = record.get("completed_at") or time.time()
                 task = record.get("task")
                 if task and not task.done():
                     task.cancel()
@@ -504,81 +563,107 @@ class SharedGPUScheduler:
         """Schedule and execute an image generation job under the GPU lock."""
         record = await self.register_job(request)
         cancel_event = record["cancel_event"]
+        cancel_path = record.get("cancel_path")
+
+        def _cleanup_cancel_flag() -> None:
+            current = self._jobs.get(record["job_id"])
+            if current is not None and current is not record and current.get("cancel_path") == cancel_path:
+                return
+            _clear_cancel_flag(cancel_path)
+
+        def _mark_cancelled() -> dict[str, Any]:
+            record["state"] = ImageJobState.CANCELLED
+            record["status"] = ImageJobState.CANCELLED.value
+            record["completed_at"] = record.get("completed_at") or time.time()
+            return {
+                "status": ImageJobState.CANCELLED.value,
+                "state": ImageJobState.CANCELLED.value,
+                "job_id": record["job_id"],
+                "request_id": record["request_id"],
+            }
 
         async def _execute_job():
-            if cancel_event.is_set():
-                record["state"] = ImageJobState.CANCELLED
-                record["status"] = ImageJobState.CANCELLED.value
-                return {
-                    "status": ImageJobState.CANCELLED.value,
-                    "state": ImageJobState.CANCELLED.value,
-                    "job_id": record["job_id"],
-                    "request_id": record["request_id"],
-                }
-            async with self._gpu_lock:
+            try:
                 if cancel_event.is_set():
-                    record["state"] = ImageJobState.CANCELLED
-                    record["status"] = ImageJobState.CANCELLED.value
-                    return {
-                        "status": ImageJobState.CANCELLED.value,
-                        "state": ImageJobState.CANCELLED.value,
-                        "job_id": record["job_id"],
-                        "request_id": record["request_id"],
-                    }
-                record["state"] = ImageJobState.RUNNING
-                record["status"] = ImageJobState.RUNNING.value
-                record["started_at"] = time.time()
-                try:
-                    res = await asyncio.to_thread(
-                        dispatch_fn,
-                        scene=request.original_user_instruction,
-                        user_name=request.user_name,
-                        request_id=request.request_id,
-                        is_selfie=request.is_selfie,
-                        session_id=request.session_id,
-                        cancel_token=cancel_event,
-                    )
-                    # Output verification: verify existence, size > 1024, and magic header
-                    img_id = res.get("image_id")
-                    if img_id:
-                        for ext in (".webp", ".png"):
-                            target_file = PRIVATE_GENERATED_DIR / f"{img_id}{ext}"
-                            if target_file.is_file():
-                                if not verify_image_output(target_file, min_size=1024):
-                                    raise RuntimeError(f"Output verification failed for {target_file}")
-                                break
-
-                    record["state"] = ImageJobState.COMPLETED
-                    record["status"] = ImageJobState.COMPLETED.value
-                    record["completed_at"] = time.time()
-                    result_copy = dict(res)
-                    result_copy["job_id"] = record["job_id"]
-                    result_copy["status"] = ImageJobState.COMPLETED.value
-                    result_copy.pop("cancel_token", None)
-                    record["result"] = result_copy
-                    return {**result_copy, "cancel_token": record["cancel_token"]}
-                except Exception as exc:
+                    return _mark_cancelled()
+                async with self._gpu_lock:
                     if cancel_event.is_set():
-                        record["state"] = ImageJobState.CANCELLED
-                        record["status"] = ImageJobState.CANCELLED.value
-                    else:
-                        record["state"] = ImageJobState.FAILED
-                        record["status"] = ImageJobState.FAILED.value
-                        record["error"] = str(exc)
-                    raise
+                        return _mark_cancelled()
+                    record["state"] = ImageJobState.RUNNING
+                    record["status"] = ImageJobState.RUNNING.value
+                    record["started_at"] = time.time()
+                    local_token = _FileCancelToken(event=cancel_event, cancel_path=cancel_path)
+                    worker_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            dispatch_fn,
+                            scene=request.original_user_instruction,
+                            user_name=request.user_name,
+                            request_id=request.request_id,
+                            is_selfie=request.is_selfie,
+                            session_id=request.session_id,
+                            cancel_token=local_token,
+                        )
+                    )
+                    try:
+                        res = await asyncio.shield(worker_task)
+                        if cancel_event.is_set():
+                            raise GenerationCancelled("Diffusion generation cancelled")
+                        # Output verification: verify existence, size > 1024, and magic header
+                        img_id = res.get("image_id")
+                        if img_id:
+                            for ext in (".webp", ".png"):
+                                target_file = PRIVATE_GENERATED_DIR / f"{img_id}{ext}"
+                                if target_file.is_file():
+                                    if not verify_image_output(target_file, min_size=1024):
+                                        raise RuntimeError(f"Output verification failed for {target_file}")
+                                    break
+
+                        record["state"] = ImageJobState.COMPLETED
+                        record["status"] = ImageJobState.COMPLETED.value
+                        record["completed_at"] = time.time()
+                        result_copy = dict(res)
+                        result_copy["job_id"] = record["job_id"]
+                        result_copy["status"] = ImageJobState.COMPLETED.value
+                        result_copy.pop("cancel_token", None)
+                        record["result"] = result_copy
+                        return {**result_copy, "cancel_token": record["cancel_token"]}
+                    except asyncio.CancelledError:
+                        cancel_event.set()
+                        _touch_cancel_flag(cancel_path)
+                        _mark_cancelled()
+                        with anyio.CancelScope(shield=True):
+                            try:
+                                await _join_thread_task(worker_task)
+                            except Exception:
+                                LOGGER.debug("Image worker ended during cancellation", exc_info=True)
+                        raise
+                    except Exception as exc:
+                        if isinstance(exc, GenerationCancelled) or cancel_event.is_set():
+                            _mark_cancelled()
+                        else:
+                            record["state"] = ImageJobState.FAILED
+                            record["status"] = ImageJobState.FAILED.value
+                            record["error"] = str(exc)
+                        raise
+            except asyncio.CancelledError:
+                cancel_event.set()
+                _mark_cancelled()
+                raise
+            finally:
+                _cleanup_cancel_flag()
 
         if wait:
             return await _execute_job()
-        else:
-            task = asyncio.create_task(_execute_job())
-            record["task"] = task
-            return {
-                "status": ImageJobState.QUEUED.value,
-                "state": ImageJobState.QUEUED.value,
-                "job_id": record["job_id"],
-                "request_id": record["request_id"],
-                "cancel_token": record["cancel_token"],
-            }
+        task = asyncio.create_task(_execute_job())
+        task.add_done_callback(lambda _t: _cleanup_cancel_flag())
+        record["task"] = task
+        return {
+            "status": ImageJobState.QUEUED.value,
+            "state": ImageJobState.QUEUED.value,
+            "job_id": record["job_id"],
+            "request_id": record["request_id"],
+            "cancel_token": record["cancel_token"],
+        }
 
 
 class IntentRequest(BaseModel):
@@ -606,35 +691,55 @@ def create_app(
     app.state.rate_limit_maps = (session_rate_limits, ip_rate_limits)
     scheduler = SharedGPUScheduler(image_backend=image_backend, gpu_lock=gpu_gate)
 
-    def _dispatch_image(scene: str = "", user_name: str = "", request_id: str = "", is_selfie: bool | None = None, session_id: str = "", **kwargs: Any):
+    def _dispatch_image(
+        scene: str = "",
+        user_name: str = "",
+        request_id: str = "",
+        is_selfie: bool | None = None,
+        session_id: str = "",
+        cancel_token: Any = None,
+        **kwargs: Any,
+    ):
         if image_runner is not None:
-            sig = inspect.signature(image_runner)
-            kw = {"scene": scene, "user_name": user_name, "request_id": request_id, "is_selfie": is_selfie, "session_id": session_id}
-            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()) or "cancel_token" in sig.parameters:
-                kw.update(kwargs)
-            return image_runner(**{k: v for k, v in kw.items() if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())})
-        is_prod = bool(os.environ.get("SPACE_ID") or os.environ.get("PRODUCTION", "").lower() == "true" or os.environ.get("SPACES_ZERO_GPU"))
-        gpu_kwargs = {k: v for k, v in kwargs.items() if k not in ("cancel_token", "cancellation_token", "cancel_event") and not isinstance(v, (threading.Event, asyncio.Event, asyncio.Lock))}
-        if is_prod:
-            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **gpu_kwargs)
-        if image_runtime is not None and not getattr(image_runtime, "is_mock", False):
-            return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **gpu_kwargs)
-        if hasattr(image_backend, "generate"):
-            if is_prod and getattr(image_backend, "is_mock", False):
-                raise RuntimeError("Image generation is currently unavailable. Mock generation is disabled in production.")
-            sig = inspect.signature(image_backend.generate)
-            kw = {"scene": scene, "user_name": user_name}
-            if "request_id" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kw["request_id"] = request_id
-            if "session_id" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kw["session_id"] = session_id
-            if "is_selfie" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kw["is_selfie"] = is_selfie
-            for k, v in kwargs.items():
-                if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                    kw[k] = v
-            return image_backend.generate(**kw)
-        return generate_image_on_gpu(scene=scene, user_name=user_name, request_id=request_id, is_selfie=is_selfie, session_id=session_id, **kwargs)
+            return image_runner(
+                scene=scene,
+                user_name=user_name,
+                request_id=request_id,
+                is_selfie=is_selfie,
+                session_id=session_id,
+                cancel_token=cancel_token,
+                **kwargs,
+            )
+        is_prod = bool(
+            os.environ.get("SPACE_ID")
+            or os.environ.get("PRODUCTION", "").lower() == "true"
+            or os.environ.get("SPACES_ZERO_GPU")
+        )
+        use_gpu_fn = is_prod or (image_runtime is not None and not getattr(image_runtime, "is_mock", False))
+        if not use_gpu_fn and hasattr(image_backend, "generate"):
+            return image_backend.generate(
+                scene=scene,
+                user_name=user_name,
+                request_id=request_id,
+                is_selfie=is_selfie,
+                session_id=session_id,
+                cancel_token=cancel_token,
+                **kwargs,
+            )
+        safe_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ("cancel_token", "cancellation_token", "cancel_event")
+            and not isinstance(v, (threading.Event, asyncio.Event, asyncio.Lock, _FileCancelToken))
+        }
+        return generate_image_on_gpu(
+            scene=scene,
+            user_name=user_name,
+            request_id=request_id,
+            is_selfie=is_selfie,
+            session_id=session_id,
+            **safe_kwargs,
+        )
 
     @app.post("/api/image/intent")
     def get_image_intent(body: IntentRequest):

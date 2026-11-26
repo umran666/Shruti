@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -754,6 +755,116 @@ class TestMOSSProviderRuntimeAndFallback(unittest.TestCase):
                 sys.modules.pop("pipeline_moss_image", None)
             else:
                 sys.modules["pipeline_moss_image"] = prev_mod
+
+    def test_moss_prompt_only_scheduler_step_abort_and_uncached_cleanup(self):
+        from image_backend import GenerationCancelled
+
+        steps_executed = 0
+        cancel_event = threading.Event()
+
+        class _FakeScheduler:
+            def step(self, model_output, timestep, sample, **kwargs):
+                nonlocal steps_executed
+                steps_executed += 1
+                if steps_executed == 2:
+                    cancel_event.set()
+                return (sample,)
+
+        orig_step = _FakeScheduler.step
+
+        class _Fake8StepPipe:
+            def __init__(self):
+                self.scheduler = _FakeScheduler()
+
+            def __call__(self, **kwargs):
+                sample = torch.zeros(1)
+                for step_idx in range(8):
+                    sample = self.scheduler.step(sample, step_idx, sample)[0]
+                out = MagicMock()
+                out.images = [Image.new("RGB", (832, 1216), color=(180, 140, 160))]
+                return out
+
+        fake_pipe = _Fake8StepPipe()
+        orig_bound_step = fake_pipe.scheduler.step
+        self.assertEqual(orig_step.__name__, orig_bound_step.__name__)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            priv_dir = tmp_root / "private_generated"
+            reg_file = tmp_root / "image_registry.json"
+            with (
+                patch("image_backend.PRIVATE_GENERATED_DIR", priv_dir),
+                patch("image_backend.GENERATED_DIR", priv_dir),
+                patch("image_backend.REGISTRY_FILE", reg_file),
+            ):
+                provider = MOSSImageProvider(pipe=fake_pipe, device="cpu", is_mock=False, asset_paths={})
+                runtime = ImageRuntime(pipe=fake_pipe, device="cpu", is_mock=False, provider=provider)
+
+                with self.assertRaises(GenerationCancelled):
+                    runtime.generate(
+                        scene="cozy bedroom selfie",
+                        is_selfie=True,
+                        request_id="req-step-abort",
+                        session_id="sess-step-abort",
+                        seed=42,
+                        cancel_token=cancel_event,
+                    )
+
+                self.assertEqual(steps_executed, 2)
+                self.assertEqual(list(priv_dir.glob("*.webp")), [])
+                self.assertEqual(fake_pipe.scheduler.step, orig_bound_step)
+                self.assertNotIn("sess-step-abort:req-step-abort", runtime._idempotency_cache)
+                self.assertEqual(len(runtime._image_registry), 0)
+
+                # Retry with the same (session_id, request_id) must succeed and not be poisoned by cache
+                steps_executed = 0
+                retry_res = runtime.generate(
+                    scene="cozy bedroom selfie",
+                    is_selfie=True,
+                    request_id="req-step-abort",
+                    session_id="sess-step-abort",
+                    seed=42,
+                )
+                self.assertEqual(retry_res["status"], "COMPLETED")
+                self.assertEqual(steps_executed, 8)
+                self.assertEqual(len(list(priv_dir.glob("*.webp"))), 1)
+
+    def test_moss_custom_pipe_without_scheduler_step_graceful(self):
+        from image_backend import GenerationCancelled
+
+        pipe_calls = 0
+
+        class _CustomPipeNoScheduler:
+            def __call__(self, **kwargs):
+                nonlocal pipe_calls
+                pipe_calls += 1
+                out = MagicMock()
+                out.images = [Image.new("RGB", (832, 1216), color=(190, 150, 170))]
+                return out
+
+        custom_pipe = _CustomPipeNoScheduler()
+        provider = MOSSImageProvider(pipe=custom_pipe, device="cpu", is_mock=False, asset_paths={})
+        cancel_event = threading.Event()
+
+        img, meta = provider.generate(
+            scene="wearing a red saree",
+            is_selfie=False,
+            seed=7,
+            cancel_token=cancel_event,
+        )
+        self.assertIsNotNone(img)
+        self.assertEqual(meta["status"], "COMPLETED")
+        self.assertEqual(pipe_calls, 1)
+
+        cancel_event.set()
+        with self.assertRaises(GenerationCancelled):
+            provider.generate(
+                scene="wearing a red saree",
+                is_selfie=False,
+                seed=7,
+                cancel_token=cancel_event,
+            )
+        self.assertEqual(pipe_calls, 1)
 
 
 if __name__ == "__main__":
