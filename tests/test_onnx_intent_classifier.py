@@ -197,3 +197,62 @@ def test_input_capped_at_2000_chars(classifier):
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.10
     assert res_fast.is_explicit is True
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "send me a cute selfie",
+        "take a sweet selfie",
+        "show me a pretty picture",
+        "can i see a cute pic",
+        "Send me a sweet candid selfie",
+    ],
+)
+def test_natural_adjective_modified_requests_trigger_explicitly(classifier, msg):
+    label, _ = classifier.classify(msg)
+    assert label == "IMAGE_GENERATION"
+    res = classify_image_intent(msg)
+    assert res.is_explicit is True
+    assert res.intent == ImageIntent.EXPLICIT_SELFIE
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "take a portrait photo",
+        "quick selfie in bedroom",
+    ],
+)
+def test_ambiguous_noun_phrases_stay_ambiguous(msg):
+    res = classify_image_intent(msg)
+    assert res.is_explicit is False
+    assert res.intent == ImageIntent.AMBIGUOUS
+
+
+def test_non_destructive_scene_preservation_and_store_canonicalization():
+    paris = classify_image_intent("Send me a photo of you in Paris")
+    assert paris.is_explicit is True
+    assert "paris" in paris.scene.lower()
+    assert "city street" not in paris.scene.lower()
+
+    cafe_pose = classify_image_intent("Send me a photo of you sitting in a cafe")
+    assert cafe_pose.is_explicit is True
+    assert cafe_pose.scene == "sitting in a cafe"
+
+    garden_pose = classify_image_intent("Send me a photo of you standing in a garden")
+    assert garden_pose.is_explicit is True
+    assert garden_pose.scene == "standing in a garden"
+
+    dept_store = classify_image_intent("Send me a photo of you in a department store")
+    assert dept_store.is_explicit is True
+    assert dept_store.scene == "in a department store"
+
+    boutique = classify_image_intent("Send me a photo of you at a boutique")
+    assert boutique.is_explicit is True
+    assert boutique.scene == "at a boutique"
+
+    broken_store = classify_image_intent("Send me a selfie picture of yours on a store")
+    assert broken_store.is_explicit is True
+    assert broken_store.is_selfie is True
+    assert broken_store.scene == "in a retail store"

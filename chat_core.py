@@ -327,14 +327,26 @@ _ENGLISH_EXPLICIT_PORTRAIT = re.compile(
     r"|\bportrait (?:please|plz|pls)\b",
     re.IGNORECASE,
 )
+_SELFIE_ADJECTIVES = (
+    r"(?:(?:cute|sweet|pretty|lovely|nice|hot|sexy|adorable|beautiful|gorgeous|"
+    r"candid|casual|quick|little|warm|cozy)\s+){0,2}"
+)
 _ENGLISH_EXPLICIT_SELFIE = re.compile(
-    r"\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:a |your |ur |the )?(?:photo|selfie|picture|pic|snap|photograph)\b"
-    r"|\b(?:can i see|let me see|wanna see|want to see) (?:a |your |ur |the )?(?:photo|selfie|picture|pic|face)\b"
+    r"\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:(?:an?|your|ur|the) )?"
+    + _SELFIE_ADJECTIVES
+    + r"(?:photo|selfie|picture|pic|snap|photograph)\b"
+    r"|\b(?:can i see|let me see|wanna see|want to see) (?:(?:an?|your|ur|the) )?"
+    + _SELFIE_ADJECTIVES
+    + r"(?:photo|selfie|picture|pic|face)\b"
     r"|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b"
     r"|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b"
     r"|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b"
-    r"|\b(?:(?:a|an|one|your|ur|the) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|snap|photograph) of (?:you|yourself|urself|yours|shruti)\b"
-    r"|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b"
+    r"|\b(?:(?:an?|one|your|ur|the) )?"
+    + _SELFIE_ADJECTIVES
+    + r"(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|snap|photograph) of (?:you|yourself|urself|yours|shruti)\b"
+    r"|\b(?:your|ur) "
+    + _SELFIE_ADJECTIVES
+    + r"(?:selfie|photo|picture|pic|snap)\b"
     r"|\b(?:selfie|photo|pic) (?:please|plz|pls)\b"
     r"|\b(?:send|give|show|drop|post|share|take)(?: me)?(?: a| some| your| ur)? nudes?\b"
     r"|\b(?:take off|remove) (?:your |ur |all )?(?:clothes|outfit|dress|shirt|top|saree|bra|panties)\b"
@@ -350,8 +362,8 @@ _SCENE_CLAUSE = (
 )
 _EXPLICIT_SCENE_REQUEST = re.compile(
     r"\b(?:show me|send me|send|take|snap|share|give me|post|drop|imagine|generate|draw|create) "
-    r"(?:(?:an?|your|ur|the) )?" + _SCENE_NOUN + r"(?:\s+of\s+" + _SCENE_TARGET + r")? " + _SCENE_CLAUSE
-    + r"|\b(?:(?:an?|your|ur|the) )?" + _SCENE_NOUN + r"\s+of\s+" + _SCENE_TARGET + r" " + _SCENE_CLAUSE
+    r"(?:(?:an?|your|ur|the) )?" + _SELFIE_ADJECTIVES + _SCENE_NOUN + r"(?:\s+of\s+" + _SCENE_TARGET + r")? " + _SCENE_CLAUSE
+    + r"|\b(?:(?:an?|your|ur|the) )?" + _SELFIE_ADJECTIVES + _SCENE_NOUN + r"\s+of\s+" + _SCENE_TARGET + r" " + _SCENE_CLAUSE
     + r"|\b(?:imagine|generate|draw|create) " + _SCENE_TARGET + r" " + _SCENE_CLAUSE,
     re.IGNORECASE,
 )
@@ -410,38 +422,42 @@ def _has_explicit_request(text: str) -> bool:
     )
 
 
-def _canonicalize_explicit_scene(scene: str) -> str:
-    """Canonicalize simple location-only clauses (e.g. 'on a store' -> 'in a retail store')."""
-    try:
-        from image_backend import parse_structured_scene
+_BARE_VENUE_KEYS = frozenset({
+    *_LOCATION_PHRASES.keys(),
+    "retail store",
+    "grocery store",
+    "shopping mall",
+    "office meeting room",
+    "cozy bedroom",
+    "library",
+    "library corner",
+    "kitchen",
+    "gym",
+    "car interior",
+    "studio",
+    "botanical garden",
+    "cozy rustic cabin",
+    "bright modern room",
+})
+_BROKEN_STORE_CANONICAL = (
+    (re.compile(r"^(?:(?:on\s+(?:(?:a|an|the)\s+)?)|in\s+)?(?:retail\s+)?store$"), "in a retail store"),
+    (re.compile(r"^(?:(?:on\s+(?:(?:a|an|the)\s+)?)|in\s+)?grocery\s+store$"), "in a grocery store"),
+    (re.compile(r"^(?:(?:on\s+(?:(?:a|an|the)\s+)?)|in\s+)?(?:shopping\s+)?mall$"), "in a shopping mall"),
+)
 
-        struct = parse_structured_scene(text=scene)
-    except Exception:
+
+def _canonicalize_explicit_scene(scene: str) -> str:
+    """Canonicalize broken store phrases and bare un-prepositioned venue keys without altering user scenes."""
+    clean = " ".join((scene or "").split()).strip()
+    if not clean:
         return scene
-    if not struct.location or struct.outfit or struct.lighting or struct.residual_attributes:
-        return scene
-    formatted = _format_location_phrase(struct.location)
-    if not formatted:
-        return scene
-    words = scene.lower().split()
-    scene_prep = words[0] if words else ""
-    formatted_parts = formatted.lower().split()
-    formatted_prep = formatted_parts[0] if formatted_parts else ""
-    has_det = len(words) >= 2 and words[1] in _DETERMINERS
-    formatted_has_det = len(formatted_parts) >= 2 and formatted_parts[1] in _DETERMINERS
-    if (
-        scene_prep != formatted_prep
-        or (formatted_has_det and not has_det)
-        or struct.location in ("retail store", "grocery store", "shopping mall", "poolside", "autumn leaves")
-    ):
-        if (
-            scene_prep in ("in", "at")
-            and formatted_prep in ("in", "at")
-            and has_det
-            and struct.location not in ("retail store", "grocery store", "shopping mall")
-        ):
-            return scene
-        return formatted
+    lower = clean.lower()
+    for pat, canonical in _BROKEN_STORE_CANONICAL:
+        if pat.fullmatch(lower):
+            return canonical
+    bare = re.sub(r"^(?:a|an|the)\s+", "", lower)
+    if bare in _BARE_VENUE_KEYS:
+        return _format_location_phrase(bare)
     return scene
 _PHOTO_CUE = re.compile(
     r"\[(?:PHOTO|SELFIE):\s*([^\]]+)\]|<(?:photo|selfie):\s*([^>]+)>",
@@ -512,8 +528,10 @@ def classify_image_intent(
     if _USER_OWN_PHOTO_RE.search(text):
         return IntentResult(ImageIntent.NONE, "", False, is_selfie=False)
 
+    has_explicit = _has_explicit_request(text)
+
     # Return AMBIGUOUS for bare/conversational photo nouns without explicit request intent
-    if _AMBIGUOUS_PHOTO.search(text) and not _has_explicit_request(text):
+    if _AMBIGUOUS_PHOTO.search(text) and not has_explicit:
         return IntentResult(
             ImageIntent.AMBIGUOUS,
             "",
@@ -522,9 +540,12 @@ def classify_image_intent(
             is_selfie="selfie" in text,
         )
 
-    # Pre-route via CPU ONNXIntentClassifier (Umranz/intent-classifier)
-    classifier = get_intent_classifier()
-    label, conf = classifier.classify(text)
+    # Fast-path deterministic explicit requests without lazy ONNX cold-start/inference overhead
+    if has_explicit:
+        label = "IMAGE_GENERATION"
+    else:
+        classifier = get_intent_classifier()
+        label, _ = classifier.classify(text)
 
     if label == "IMAGE_GENERATION":
         scene_match = _EXPLICIT_SCENE_REQUEST.search(text)
