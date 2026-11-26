@@ -35,7 +35,25 @@ const memoriesGrid = document.getElementById('memories-grid');
 const modelStatus = document.getElementById('model-status');
 const PHOTO_CUE_REGEX = /\[(?:PHOTO|SELFIE):\s*([^\]]+)\]|<(?:photo|selfie):\s*([^>]+)>/i;
 const PHOTO_CUE_GLOBAL_REGEX = /\[(?:PHOTO|SELFIE):\s*[^\]]+\]|<(?:photo|selfie):\s*[^>]+>/gi;
-const USER_PHOTO_INTENT_REGEX = /\b(?:photo|selfie|picture|pic|snap)\b/i;
+const MAX_IMAGE_BLOBS = 20;
+const EMPTY_IMAGE_INTENT = Object.freeze({
+  intent: 'none',
+  is_explicit: false,
+  scene: '',
+  is_followup: false,
+  is_selfie: false,
+});
+const PHOTO_INTENT_CMD_REGEX = /^\s*\/(?:selfie|imagine|photo|pic)\b/i;
+const PHOTO_INTENT_CUE_REGEX = /\b(?:photo\w*|selfie\w*|pics?|picx|photu|pictures?|snaps?|portraits?|tasveer\w*|tasvir\w*|photograph\w*|images?|look(?:ing)?\s+like|(?:how|what)\s+(?:do\s+)?you\s+look|face|chehra|dress\w*|saree\w*|sari\w*|lehenga\w*|choli\w*|kurti\w*|outfit\w*|cloth\w*|lingerie|bikini\w*|nude\w*|naked|topless|undress\w*|strip\w*|bra|panties|boob\w*|breast\w*|tits|cleavage|nipples|dikha\w*|bhej\w*|chahiye|dekhn\w*)\b/i;
+const PHOTO_FOLLOWUP_CUE_REGEX = /\b(?:where(?:'s| is)|show\s+(?:(?:it\s+)?to\s+me|me(?:\s+it)?)|send\s+it|let\s+me\s+see|still\s+waiting|i(?:'m| am)\s+waiting|waiting)\b/i;
+
+const blobCache = new Map();
+const activeCardUrls = new Set();
+const memoriesUrls = new Set();
+const pendingDownloadUrls = new Set();
+let currentLightboxUrl = '';
+let currentLightboxItem = null;
+let memoriesOpen = false;
 
 function cleanAssistantText(text) {
   if (typeof text !== 'string') return '';
@@ -203,71 +221,183 @@ function removeTurn(turn) {
   turn.assistant?.wrapper.remove();
 }
 
-function classifyUserImageIntent(message, history = null) {
-  if (typeof message !== 'string') return { is_explicit: false, scene: '', is_selfie: false };
-  const clean = message.trim();
-  if (!clean) return { is_explicit: false, scene: '', is_selfie: false };
-  if (/^\s*\/selfie\b/i.test(clean)) return { is_explicit: true, scene: 'sweet candid selfie', is_selfie: true };
-  const cmdImagine = /^\s*\/(?:imagine|photo|pic)\s*(.*)/i.exec(clean);
-  if (cmdImagine) return { is_explicit: true, scene: cmdImagine[1].trim() || 'candid portrait', is_selfie: false };
+function revokeObjectUrl(url) {
+  if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(url);
+  }
+}
 
-  const text = clean.toLowerCase();
-  const photoNegative = /\b(?:don't|dont|do not|no|never|stop) (?:(?:want|need|ask)(?: you)?(?: to)? )?(?:send|sending|take|taking|share|sharing|want)? ?(?:me )?(?:a |your |any )?(?:photo|selfie|picture|pic|snap|tasveer|image)s?\b/i;
-  const hindiNegative = /\b(?:mat|nahi|nahin|nai|rehne do|rahne do|rok(?: do)?|roko|band karo|band kar|band kijiye|chhod do|chod do) (?:(?:bhejo|bhejna|bhej|bhejiye|dikhao|dikhana|send karo|send karna|send|share karo|share|lo|lena|chahiye|dekhni|dekhna) )?(?:(?:mujhe|humein|apni|apna|apne|tumhari|teri|meri|koi|kisi|ek|a|your|ur|any) )?(?:photo|selfie|picture|pic|snap|tasveer|tasvir|image)s?\b|\b(?:photo|selfie|picture|pic|snap|tasveer|tasvir|image)s? (?:(?:please|plz|pls|bhi|to|ab|bhejna|bhejo|bhej|bhejiye|lena|lo|dikhao|dikhana|send karna|send karo|send|share) )*(?:mat|nahi|nahin|nai|rehne do|rahne do|band karo|band kar|band kijiye|rok(?: do)?|roko|chhod do|chod do)\b|\b(?:photo|selfie|picture|pic|snap|tasveer|tasvir|image)s? (?:.*?\b)?(?:bhejo|bhejna|bhej|bhejiye|dikhao|dikhana|lo|lena|send karo|send karna|send|share|karo|karna) (?:mat|nahi|nahin|nai)\b|\bna (?:bhejo|bhejna|bhej|bhejiye|dikhao|dikhana|lo|lena|send karo|send karna|send|share|karo|karna) (?:.*?\b)?(?:photo|selfie|picture|pic|snap|tasveer|tasvir|image)s?\b|\b(?:photo|selfie|picture|pic|snap|tasveer|tasvir|image)s? (?:.*?\b)?na (?:bhejo|bhejna|bhej|bhejiye|dikhao|dikhana|lo|lena|send karo|send karna|send|share|karo|karna)\b|\b(?:apni|apna|apne|tumhari|teri|meri|mujhe|ek|koi) (?:photo|selfie|picture|pic|snap|tasveer|tasvir|image)s? (?:(?:please|plz|pls|bhi|to|ab) )?(?:mat|nahi|nahin|nai)\b/i;
-  if (photoNegative.test(text) || hindiNegative.test(text)) {
-    return { is_explicit: false, scene: '', is_selfie: false };
+function revokeMemoriesUrls() {
+  memoriesUrls.forEach(revokeObjectUrl);
+  memoriesUrls.clear();
+}
+
+function revokeAllImageUrls() {
+  activeCardUrls.forEach(revokeObjectUrl);
+  activeCardUrls.clear();
+  revokeMemoriesUrls();
+  pendingDownloadUrls.forEach(revokeObjectUrl);
+  pendingDownloadUrls.clear();
+  if (currentLightboxUrl) {
+    revokeObjectUrl(currentLightboxUrl);
+    currentLightboxUrl = '';
+  }
+  currentLightboxItem = null;
+  blobCache.clear();
+}
+
+function cacheImageBlob(imageId, blob, mimeType) {
+  if (!imageId || !blob) return;
+  if (blobCache.has(imageId)) blobCache.delete(imageId);
+  while (blobCache.size >= MAX_IMAGE_BLOBS) {
+    const oldestKey = blobCache.keys().next().value;
+    blobCache.delete(oldestKey);
+  }
+  blobCache.set(imageId, { blob, mimeType });
+}
+
+function extractQueryToken(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx === -1) return '';
+  const query = rawUrl.slice(qIdx + 1).split('#')[0];
+  if (typeof URLSearchParams !== 'undefined') {
+    const params = new URLSearchParams(query);
+    return (params.get('token') || params.get('session') || '').trim();
+  }
+  for (const pair of query.split('&')) {
+    const [k, v = ''] = pair.split('=');
+    if (k === 'token' || k === 'session') return decodeURIComponent(v.replace(/\+/g, ' ')).trim();
+  }
+  return '';
+}
+
+async function fetchAuthorizedImageBlob(data) {
+  if (!data || typeof data !== 'object') {
+    throw new Error('Invalid photo response');
+  }
+  const rawUrl = typeof data.url === 'string' ? data.url.trim() : '';
+  const isViewUrl = /^\/api\/image\/view\//i.test(rawUrl);
+  const viewPathname = isViewUrl ? rawUrl.split(/[?#]/)[0] : '';
+  const explicitId = typeof data.image_id === 'string' ? data.image_id.trim() : '';
+  const pathSegment = isViewUrl ? viewPathname.replace(/^\/api\/image\/view\//i, '').split('/')[0] : '';
+  let decodedPathId = pathSegment;
+  try {
+    decodedPathId = decodeURIComponent(pathSegment);
+  } catch { /* keep raw path segment */ }
+  const imageId = explicitId || decodedPathId;
+  const token = (typeof data.token === 'string' ? data.token.trim() : '') || extractQueryToken(rawUrl);
+
+  if (isViewUrl || (imageId && token)) {
+    if (!imageId || !token) {
+      throw new Error('Missing capability token for private image');
+    }
+    const viewPath = explicitId ? `/api/image/view/${encodeURIComponent(explicitId)}` : viewPathname;
+    const res = await fetch(viewPath, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      referrerPolicy: 'no-referrer',
+    });
+    if (!res || !res.ok) {
+      throw new Error(`Authorized image fetch failed (${res?.status || 'network'})`);
+    }
+    const blob = await res.blob();
+    const mimeType = (blob && blob.type) || res.headers?.get?.('Content-Type') || 'image/webp';
+    cacheImageBlob(imageId, blob, mimeType);
+    const blobUrl = URL.createObjectURL(blob);
+    return { blobUrl, imageId, externalUrl: '', mimeType };
   }
 
-  const followupPatterns = [
-    /\bwhere(?:'s| is) (?:the |my )?(?:photo|selfie|picture|pic|image|portrait)\b/i,
-    /^\s*(?:please )?show (?:(?:it )?to me|me(?: it)?)(?: please)?[.!? ]*$/i,
-    /^\s*(?:please )?send it(?: to me)?(?: please)?[.!? ]*$/i,
-    /^\s*(?:please )?let me see(?: it)?(?: please)?[.!? ]*$/i,
-    /^\s*(?:i(?:'m| am)|still) waiting(?: for (?:it|the (?:photo|selfie|pic|portrait)))?[.!? ]*$/i,
-  ];
-  if (Array.isArray(history) && followupPatterns.some(p => p.test(text))) {
-    const userMsgs = history.filter(t => t.role === 'user').map(t => t.content);
+  if (!rawUrl) {
+    throw new Error('Invalid photo response');
+  }
+
+  return {
+    blobUrl: '',
+    imageId: imageId || `ext_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    externalUrl: rawUrl,
+    mimeType: '',
+  };
+}
+
+function hasPhotoIntentCue(message, history = null) {
+  if (typeof message !== 'string') return false;
+  const clean = message.trim();
+  if (!clean) return false;
+  if (PHOTO_INTENT_CMD_REGEX.test(clean) || PHOTO_INTENT_CUE_REGEX.test(clean)) {
+    return true;
+  }
+  if (Array.isArray(history) && PHOTO_FOLLOWUP_CUE_REGEX.test(clean)) {
+    const userMsgs = history
+      .filter(t => t && t.role === 'user' && typeof t.content === 'string')
+      .map(t => t.content);
     for (let i = userMsgs.length - 1; i >= Math.max(0, userMsgs.length - 4); i--) {
-      const past = classifyUserImageIntent(userMsgs[i], null);
-      if (past.is_explicit && !past.is_followup) {
-        let isSelfie = past.is_selfie;
-        if (/\bselfie\b/i.test(text)) isSelfie = true;
-        else if (/\bportrait\b/i.test(text)) isSelfie = false;
-        return { is_explicit: true, scene: past.scene, is_followup: true, is_selfie: isSelfie };
+      if (PHOTO_INTENT_CMD_REGEX.test(userMsgs[i]) || PHOTO_INTENT_CUE_REGEX.test(userMsgs[i])) {
+        return true;
       }
     }
   }
+  return false;
+}
 
-  const sceneMatch = /\b(?:show me|send me|take|share|give me) (?:(?:a|an|your|ur) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
-    || /\b(?:(?:a|an|your|ur) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s? of (?:you|yourself|urself|yours|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
-    || /\b(?:imagine|generate|draw|create) (?:an? )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|portrait|image)s?(?:\s+of\s+(?:you|yourself|urself|yours|shruti))? ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text)
-    || /\b(?:imagine|generate|draw|create) (?:you|yourself|shruti) ((?:in|at|on|under|with|wearing|drinking|eating|doing|to|standing|sitting|lying|kneeling|reclining|posing|holding) .+)/i.exec(text);
-  if (sceneMatch) {
-    const matchedPrefix = sceneMatch[0].toLowerCase();
-    const isSelfie = matchedPrefix.includes('selfie');
-    const rawScene = (sceneMatch[1] || sceneMatch[2] || sceneMatch[3] || sceneMatch[4] || '').trim().replace(/[.?! ]+$/, '');
-    return { is_explicit: true, scene: rawScene, is_selfie: isSelfie };
+async function classifyUserImageIntent(message, history = null, { force = false } = {}) {
+  if (typeof message !== 'string') return { ...EMPTY_IMAGE_INTENT };
+  const clean = message.trim();
+  if (!clean || (!force && !hasPhotoIntentCue(clean, history))) {
+    return { ...EMPTY_IMAGE_INTENT };
   }
 
-  const englishPortrait = /\b(?:generate|draw|create|take|send|give me|show me|share) (?:an? )?(?:portrait) of (?:you|yourself|shruti)\b|\b(?:(?:a|an|one|your|ur|the) )?portrait of (?:you|yourself|urself|shruti)\b|\bportrait (?:please|plz|pls)\b/i;
-  if (englishPortrait.test(text)) {
-    return { is_explicit: true, scene: 'candid portrait', is_selfie: false };
+  const trimmedHistory = Array.isArray(history) ? history.slice(-8) : [];
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timeoutId = null;
+  if (controller) {
+    timeoutId = setTimeout(() => controller.abort(), 5000);
   }
 
-  const hindiSelfie = /\b(?:apni|apna|tumhari|teri) (?:photo|pic|picture|selfie|tasveer|tasvir)\b|\b(?:ek )?(?:selfie|photo|pic|tasveer) (?:bhejo|bhej|bhejiye|dikhao|send karo|share karo|de do|do|dedo)\b|\bmujhe (?:tumhari|apni) (?:photo|pic|selfie) (?:chahiye|dekhni)\b|\b(?:apni|apna) (?:photo|pic|selfie) (?:dikhao|send karo|bhejo|de do|do)\b|\bek (?:selfie|photo|pic)\b/i;
-  const englishSelfie = /\b(?:send|take|snap|share|give me|show me|post) (?:me )?(?:a |your |ur )?(?:photo|selfie|picture|pic|snap|photograph)\b|\b(?:can i see|let me see|wanna see|want to see) (?:a |your |ur )?(?:photo|selfie|picture|pic|face|dress|saree|outfit|clothes|body|boobs|breasts|tits|lingerie)\b|\b(?:what (?:do )?you look like|how (?:do )?you look|see (?:how|what)? ?you look)\b|\b(?:send (?:me )?your (?:pic|photo|selfie|picture)|send a selfie|take a selfie)\b|\b(?:send|give|show|drop|post|share)(?: me)?(?: a| some| your| ur)? nudes?\b|\b(?:take off|remove) (?:your |ur |all )?(?:clothes|outfit|dress|shirt|top|saree|bra|panties)\b|\b(?:get (?:naked|undressed)|undress|strip|naked)\b|\b(?:generate|draw|create) (?:an? )?(?:image|photo|picture|selfie) of (?:you|yourself|shruti)\b|\b(?:(?:a|an|one|your|ur|the) )?(?:selfie(?:\s+(?:picture|photo|pic))?|photo|picture|pic|snap|photograph) of (?:you|yourself|urself|yours|shruti)\b|\b(?:your|ur) (?:selfie|photo|picture|pic|snap)\b|\b(?:selfie|photo|pic) (?:please|plz|pls)\b/i;
-
-  if (englishSelfie.test(text) || hindiSelfie.test(text)) {
-    return { is_explicit: true, scene: 'candid smartphone selfie', is_selfie: true };
+  try {
+    const fetchOptions = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: clean, history: trimmedHistory }),
+      referrerPolicy: 'no-referrer',
+    };
+    if (controller) fetchOptions.signal = controller.signal;
+    const res = await fetch('/api/image/intent', fetchOptions);
+    if (!res || !res.ok) return { ...EMPTY_IMAGE_INTENT };
+    const data = await res.json();
+    if (!data || typeof data !== 'object' || typeof data.is_explicit !== 'boolean') {
+      return { ...EMPTY_IMAGE_INTENT };
+    }
+    return {
+      intent: typeof data.intent === 'string' ? data.intent : (data.is_explicit ? 'explicit_scene' : 'none'),
+      is_explicit: data.is_explicit === true,
+      scene: typeof data.scene === 'string' ? data.scene : '',
+      is_followup: Boolean(data.is_followup),
+      is_selfie: Boolean(data.is_selfie),
+    };
+  } catch {
+    return { ...EMPTY_IMAGE_INTENT };
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
+}
 
-  return { is_explicit: false, scene: '', is_selfie: false };
+async function resolveAndDispatchPhoto(turn, historyBefore, turnEpoch, forceIntentCheck = false) {
+  const userIntent = await classifyUserImageIntent(turn.message, historyBefore, { force: forceIntentCheck });
+  if (state.epoch !== turnEpoch) return;
+  if (userIntent.is_explicit !== true) return;
+  const resolvedScene = userIntent.scene || (userIntent.is_selfie ? 'candid smartphone selfie' : 'candid portrait');
+  const requestId = turn.requestId || ((typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : (`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`));
+  void addPhotoMessage(resolvedScene, requestId, userIntent.is_selfie, null, turn.message);
 }
 
 function finishTurn(turn, keepPartial = false) {
   if (!isCurrent(turn)) return;
   if (turn.reply.trim()) {
-    const userIntent = classifyUserImageIntent(turn.message, state.history);
+    const historyBefore = state.history.slice();
+    const turnEpoch = state.epoch;
     const photoMatch = PHOTO_CUE_REGEX.exec(turn.reply);
     let cleanedReply = turn.reply;
 
@@ -283,8 +413,9 @@ function finishTurn(turn, keepPartial = false) {
       }
     }
 
-    const historyContent = cleanedReply || (userIntent.is_explicit
-      ? (userIntent.is_selfie ? 'Here is a selfie for you! 💕' : 'Here is a photo for you! 💕')
+    const isSelfieFallback = /selfie/i.test(turn.message) || /selfie/i.test(photoMatch?.[0] || '');
+    const historyContent = cleanedReply || (photoMatch
+      ? (isSelfieFallback ? 'Here is a selfie for you! 💕' : 'Here is a photo for you! 💕')
       : '💕');
     state.history.push({ role: 'user', content: turn.message }, { role: 'assistant', content: historyContent });
     // Bound model context to the backend's 50 complete-pair limit.
@@ -292,27 +423,10 @@ function finishTurn(turn, keepPartial = false) {
     if (keepPartial && turn.assistant) turn.assistant.wrapper.dataset.stopped = 'true';
 
     // Strict on-demand image generation rule:
-    // Images are generated ONLY when the user explicitly requests one.
-    let isPhotoRequested = userIntent.is_explicit;
-    let photoScene = userIntent.scene;
-    let isSelfie = userIntent.is_selfie;
-
-    // Harmonize with server's instant companion acknowledgement if client regex missed
-    if (!isPhotoRequested && /(?:taking|snapping) (?:that photo|a (?:sweet )?selfie|a photo)/i.test(turn.reply)) {
-      isPhotoRequested = true;
-      isSelfie = /selfie/i.test(turn.reply) || /selfie/i.test(turn.message);
-      const matchScene = /taking that photo\s+(?:in\s+|at\s+|under\s+)?([^.]+?)\s+for you/i.exec(turn.reply);
-      if (matchScene && matchScene[1]) {
-        photoScene = matchScene[1].trim();
-      }
-    }
-
-    if (isPhotoRequested && !keepPartial) {
-      const resolvedScene = photoScene || (isSelfie ? 'candid smartphone selfie' : 'candid portrait');
-      const requestId = turn.requestId || ((typeof crypto !== 'undefined' && crypto.randomUUID)
-        ? crypto.randomUUID()
-        : (`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`));
-      void addPhotoMessage(resolvedScene, requestId, isSelfie, null, turn.message);
+    // Images are dispatched ONLY after server /api/image/intent confirms explicit request.
+    const serverAck = /(?:taking|snapping) (?:that photo|a (?:sweet )?selfie|a photo)/i.test(turn.reply);
+    if (!keepPartial && (hasPhotoIntentCue(turn.message, historyBefore) || serverAck)) {
+      void resolveAndDispatchPhoto(turn, historyBefore, turnEpoch, serverAck);
     }
   } else {
     removeTurn(turn);
@@ -320,6 +434,19 @@ function finishTurn(turn, keepPartial = false) {
   state.active = null;
   updateControls();
   chatInput.focus();
+}
+
+function createShimmerElement(text) {
+  const shimmer = document.createElement('div');
+  shimmer.classList.add('photo-shimmer');
+  const spinner = document.createElement('span');
+  spinner.classList.add('photo-shimmer-spinner');
+  spinner.textContent = '📸';
+  const label = document.createElement('span');
+  label.textContent = text;
+  shimmer.appendChild(spinner);
+  shimmer.appendChild(label);
+  return shimmer;
 }
 
 async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingCard = null, originalInstruction = '') {
@@ -350,9 +477,7 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
     card = document.createElement('div');
     card.classList.add('photo-card');
 
-    shimmer = document.createElement('div');
-    shimmer.classList.add('photo-shimmer');
-    shimmer.innerHTML = `<span class="photo-shimmer-spinner">📸</span><span>Shruti is taking a ${isSelfie ? 'selfie' : 'photo'} for you… 💕</span>`;
+    shimmer = createShimmerElement(`Shruti is taking a ${isSelfie ? 'selfie' : 'photo'} for you… 💕`);
     card.appendChild(shimmer);
 
     wrapper.appendChild(card);
@@ -360,9 +485,12 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
     revealMessage(wrapper, 'left');
     scrollToBottom(true);
   } else {
-    shimmer = document.createElement('div');
-    shimmer.classList.add('photo-shimmer');
-    shimmer.innerHTML = `<span class="photo-shimmer-spinner">📸</span><span>Shruti is retrying your ${isSelfie ? 'selfie' : 'photo'}… 💕</span>`;
+    if (card._objectUrl) {
+      revokeObjectUrl(card._objectUrl);
+      activeCardUrls.delete(card._objectUrl);
+      card._objectUrl = '';
+    }
+    shimmer = createShimmerElement(`Shruti is retrying your ${isSelfie ? 'selfie' : 'photo'}… 💕`);
     card.replaceChildren(shimmer);
   }
 
@@ -397,6 +525,7 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
       const res = await fetch('/api/image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        referrerPolicy: 'no-referrer',
         body: JSON.stringify({
           scene,
           original_user_instruction: originalInstruction || scene,
@@ -418,30 +547,62 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
       data = await res.json();
     }
     if (state.epoch !== currentEpoch) return;
-    if (!data || !data.url) throw new Error('Invalid photo response');
+    if (!data || (!data.url && !(data.image_id && data.token))) {
+      throw new Error('Invalid photo response');
+    }
+
+    const loaded = await fetchAuthorizedImageBlob(data);
+    if (state.epoch !== currentEpoch) {
+      if (loaded.blobUrl) revokeObjectUrl(loaded.blobUrl);
+      if (loaded.imageId && !loaded.externalUrl) blobCache.delete(loaded.imageId);
+      return;
+    }
+
+    if (card._objectUrl) {
+      revokeObjectUrl(card._objectUrl);
+      activeCardUrls.delete(card._objectUrl);
+      card._objectUrl = '';
+    }
+
+    const galleryItem = {
+      id: Date.now(),
+      imageId: loaded.imageId,
+      caption: data.caption || 'Shruti 💕',
+      externalUrl: loaded.externalUrl || '',
+    };
 
     card.replaceChildren();
     const img = document.createElement('img');
-    img.src = data.url;
+    img.referrerPolicy = 'no-referrer';
+    if (loaded.blobUrl) {
+      card._objectUrl = loaded.blobUrl;
+      activeCardUrls.add(loaded.blobUrl);
+      img.src = loaded.blobUrl;
+    } else {
+      img.src = loaded.externalUrl;
+    }
     img.alt = data.caption || "Shruti's photo";
     img.classList.add('photo-img');
-    img.addEventListener('click', () => openLightbox(data.url, data.caption));
+    img.addEventListener('click', () => openLightbox(galleryItem));
     card.appendChild(img);
 
     const footer = document.createElement('div');
     footer.classList.add('photo-card-footer');
     const captionSpan = document.createElement('span');
-    captionSpan.textContent = data.caption || 'Shruti 💕';
+    captionSpan.textContent = galleryItem.caption;
     const hintSpan = document.createElement('span');
     hintSpan.classList.add('photo-view-hint');
     hintSpan.textContent = '🔍 View';
-    hintSpan.addEventListener('click', () => openLightbox(data.url, data.caption));
+    hintSpan.addEventListener('click', () => openLightbox(galleryItem));
 
     footer.appendChild(captionSpan);
     footer.appendChild(hintSpan);
     card.appendChild(footer);
 
-    state.gallery.push({ id: Date.now(), url: data.url, caption: data.caption || 'Shruti 💕' });
+    while (state.gallery.length >= MAX_IMAGE_BLOBS) {
+      state.gallery.shift();
+    }
+    state.gallery.push(galleryItem);
     updateMemoriesUI();
     scrollToBottom(true);
   } catch (err) {
@@ -476,11 +637,28 @@ async function addPhotoMessage(scene, requestId = '', isSelfie = true, existingC
   }
 }
 
-function openLightbox(url, caption) {
-  if (!lightboxModal) return;
-  lightboxImg.src = url;
-  lightboxCaption.textContent = caption || '';
-  lightboxDownload.href = url;
+function openLightbox(item) {
+  if (!lightboxModal || !item) return;
+  if (currentLightboxUrl) {
+    revokeObjectUrl(currentLightboxUrl);
+    currentLightboxUrl = '';
+  }
+  let displayUrl = '';
+  if (item.imageId && blobCache.has(item.imageId)) {
+    const cached = blobCache.get(item.imageId);
+    currentLightboxUrl = URL.createObjectURL(cached.blob);
+    displayUrl = currentLightboxUrl;
+  } else if (item.externalUrl) {
+    displayUrl = item.externalUrl;
+  }
+  if (!displayUrl) return;
+  currentLightboxItem = item;
+  if (lightboxImg) {
+    lightboxImg.referrerPolicy = 'no-referrer';
+    lightboxImg.src = displayUrl;
+  }
+  if (lightboxCaption) lightboxCaption.textContent = item.caption || '';
+  if (lightboxDownload) lightboxDownload.href = '#';
   lightboxModal.hidden = false;
   lightboxModal.setAttribute('aria-hidden', 'false');
 }
@@ -489,16 +667,60 @@ function closeLightbox() {
   if (!lightboxModal) return;
   lightboxModal.hidden = true;
   lightboxModal.setAttribute('aria-hidden', 'true');
-  lightboxImg.src = '';
+  if (lightboxImg) lightboxImg.src = '';
+  if (lightboxDownload) lightboxDownload.href = '#';
+  if (currentLightboxUrl) {
+    revokeObjectUrl(currentLightboxUrl);
+    currentLightboxUrl = '';
+  }
+  currentLightboxItem = null;
+}
+
+function handleLightboxDownload(event) {
+  event?.preventDefault?.();
+  if (!currentLightboxItem) return;
+  const cached = currentLightboxItem.imageId ? blobCache.get(currentLightboxItem.imageId) : null;
+  if (cached?.blob) {
+    const ext = /jpeg|jpg/i.test(cached.mimeType || cached.blob.type || '') ? 'jpg' : 'webp';
+    const tempUrl = URL.createObjectURL(cached.blob);
+    const anchor = document.createElement('a');
+    anchor.href = tempUrl;
+    anchor.download = `shruti_photo.${ext}`;
+    anchor.style.display = 'none';
+    document.body?.appendChild?.(anchor);
+    anchor.click?.();
+    anchor.remove?.();
+    pendingDownloadUrls.add(tempUrl);
+    setTimeout(() => {
+      pendingDownloadUrls.delete(tempUrl);
+      revokeObjectUrl(tempUrl);
+    }, 0);
+    return;
+  }
+  if (currentLightboxItem.externalUrl) {
+    const anchor = document.createElement('a');
+    anchor.href = currentLightboxItem.externalUrl;
+    anchor.referrerPolicy = 'no-referrer';
+    anchor.download = 'shruti_photo.jpg';
+    anchor.style.display = 'none';
+    document.body?.appendChild?.(anchor);
+    anchor.click?.();
+    anchor.remove?.();
+  }
 }
 
 function openMemories() {
   if (!memoriesDrawer) return;
+  memoriesOpen = true;
   memoriesDrawer.hidden = false;
   memoriesDrawer.setAttribute('aria-hidden', 'false');
+  updateMemoriesUI();
 }
 
 function closeMemories() {
+  revokeMemoriesUrls();
+  memoriesOpen = false;
+  if (memoriesGrid) memoriesGrid.replaceChildren();
   if (!memoriesDrawer) return;
   memoriesDrawer.hidden = true;
   memoriesDrawer.setAttribute('aria-hidden', 'true');
@@ -510,20 +732,38 @@ function updateMemoriesUI() {
     galleryCount.hidden = state.gallery.length === 0;
   }
   if (!memoriesGrid) return;
+  revokeMemoriesUrls();
+  if (!memoriesOpen) {
+    memoriesGrid.replaceChildren();
+    return;
+  }
   if (state.gallery.length === 0) {
-    memoriesGrid.innerHTML = '<p class="memories-empty">No photos yet. Ask Shruti for a selfie or tap 📸 to share a moment!</p>';
+    const empty = document.createElement('p');
+    empty.classList.add('memories-empty');
+    empty.textContent = 'No photos yet. Ask Shruti for a selfie or tap 📸 to share a moment!';
+    memoriesGrid.replaceChildren(empty);
     return;
   }
   memoriesGrid.replaceChildren();
   state.gallery.forEach(item => {
+    let thumbUrl = '';
+    const cached = item.imageId ? blobCache.get(item.imageId) : null;
+    if (cached?.blob) {
+      thumbUrl = URL.createObjectURL(cached.blob);
+      memoriesUrls.add(thumbUrl);
+    } else if (item.externalUrl) {
+      thumbUrl = item.externalUrl;
+    }
+    if (!thumbUrl) return;
     const thumb = document.createElement('div');
     thumb.classList.add('memories-thumb');
     thumb.title = item.caption;
     const img = document.createElement('img');
-    img.src = item.url;
+    img.referrerPolicy = 'no-referrer';
+    img.src = thumbUrl;
     img.alt = item.caption;
     thumb.appendChild(img);
-    thumb.addEventListener('click', () => openLightbox(item.url, item.caption));
+    thumb.addEventListener('click', () => openLightbox(item));
     memoriesGrid.appendChild(thumb);
   });
 }
@@ -655,9 +895,10 @@ function handleReset() {
   cancelWelcome();
   state.history = [];
   state.gallery = [];
-  updateMemoriesUI();
   closeLightbox();
   closeMemories();
+  revokeAllImageUrls();
+  updateMemoriesUI();
   state.userName = '';
   state.welcoming = false;
   chatMessages.replaceChildren();
@@ -705,6 +946,7 @@ function init() {
   if (memoriesBackdrop) memoriesBackdrop.addEventListener('click', closeMemories);
   if (lightboxClose) lightboxClose.addEventListener('click', closeLightbox);
   if (lightboxBackdrop) lightboxBackdrop.addEventListener('click', closeLightbox);
+  if (lightboxDownload) lightboxDownload.addEventListener('click', handleLightboxDownload);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       closeLightbox();
