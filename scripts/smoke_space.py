@@ -19,7 +19,22 @@ from chat_core import MODEL_ID, MODEL_REVISION  # noqa: E402
 
 REPO = "Umranz/Shruti-Soft-Chat"
 ORIGIN = "https://umranz-shruti-soft-chat.hf.space"
-TERMINAL_ERROR_STAGES = frozenset({"BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "PAUSED"})
+NON_PAUSED_ERROR_STAGES = frozenset({"BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR"})
+TERMINAL_ERROR_STAGES = NON_PAUSED_ERROR_STAGES | {"PAUSED"}
+TRANSIENT_HEALTH_STATUSES = frozenset({502, 503, 504})
+
+
+def _domains_ready(raw_runtime: object) -> bool:
+    """Return True unless runtime.raw lists domain stages that are not READY."""
+    if not isinstance(raw_runtime, dict):
+        return True
+    domains = raw_runtime.get("domains")
+    if not isinstance(domains, list) or not domains:
+        return True
+    domain_stages = [d.get("stage") for d in domains if isinstance(d, dict) and "stage" in d]
+    if not domain_stages:
+        return True
+    return all(stage == "READY" for stage in domain_stages)
 
 
 def wait_for_space_running(
@@ -32,26 +47,66 @@ def wait_for_space_running(
     """Poll Space metadata and runtime until expected_commit reaches RUNNING or raise on error/timeout."""
     deadline = time.monotonic() + max(0.0, timeout)
     last_sha = None
+    last_runtime_sha = None
     last_stage = None
     while True:
         info = api.space_info(repo)
         runtime = api.get_space_runtime(repo)
         last_sha = getattr(info, "sha", None)
         last_stage = getattr(runtime, "stage", None)
-        if expected_commit is None or last_sha == expected_commit:
-            if last_stage in TERMINAL_ERROR_STAGES:
+        raw_runtime = getattr(runtime, "raw", None)
+        last_runtime_sha = raw_runtime.get("sha") if isinstance(raw_runtime, dict) else None
+        info_matches = expected_commit is None or last_sha == expected_commit
+        runtime_sha_matches = (
+            expected_commit is None
+            or last_runtime_sha is None
+            or last_runtime_sha == expected_commit
+        )
+        if info_matches:
+            if last_stage == "PAUSED" or (last_stage in NON_PAUSED_ERROR_STAGES and runtime_sha_matches):
                 raise RuntimeError(
-                    f"Space {repo} entered terminal stage {last_stage} at commit {last_sha}."
+                    f"Space {repo} entered terminal stage {last_stage} at commit {last_sha} "
+                    f"(runtime_sha={last_runtime_sha})."
                 )
-            if last_stage == "RUNNING":
+            if last_stage == "RUNNING" and runtime_sha_matches and _domains_ready(raw_runtime):
                 return info, runtime
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError(
                 f"Timed out waiting for Space {repo} "
-                f"(expected_commit={expected_commit}, current_commit={last_sha}, stage={last_stage})."
+                f"(expected_commit={expected_commit}, current_commit={last_sha}, "
+                f"runtime_sha={last_runtime_sha}, stage={last_stage})."
             )
         time.sleep(min(poll_interval, remaining))
+
+
+def _fetch_health_with_retry(
+    client: httpx.Client,
+    wait_timeout: float,
+    poll_interval: float,
+) -> httpx.Response:
+    """Fetch /health once when wait_timeout <= 0, or retry transient 502/503/504 and TransportError."""
+    url = ORIGIN + "/health"
+    if wait_timeout <= 0:
+        return client.get(url)
+    deadline = time.monotonic() + min(30.0, wait_timeout)
+    sleep_step = min(max(poll_interval, 0.0), 2.0)
+    while True:
+        try:
+            resp = client.get(url)
+        except httpx.TransportError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(sleep_step, remaining))
+            continue
+        if resp.status_code in TRANSIENT_HEALTH_STATUSES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return resp
+            time.sleep(min(sleep_step, remaining))
+            continue
+        return resp
 
 
 def _verify_security_headers(client: httpx.Client) -> dict:
@@ -163,12 +218,17 @@ def _run_image_smoke(gc_client) -> dict:
         session_id=test_sess_id,
         api_name="/generate_image",
     )
-    img_result = img_job.result(timeout=120)
+    try:
+        img_result = img_job.result(timeout=120)
+    finally:
+        if not img_job.done():
+            img_job.cancel()
     if isinstance(img_result, (list, tuple)) and len(img_result) == 1:
         img_result = img_result[0]
     if not isinstance(img_result, dict):
         raise RuntimeError("Unexpected /generate_image result type.")
-    if img_result.get("status") in ("cancelled", "failed"):
+    status_val = str(img_result.get("status") or "").strip().lower()
+    if status_val in ("cancelled", "failed"):
         raise RuntimeError(f"/generate_image ended in terminal status {img_result.get('status')}.")
 
     image_id = str(img_result.get("image_id") or "").strip()
@@ -307,7 +367,7 @@ def run_smoke(
         "requested_hardware": runtime.requested_hardware,
     }
     with httpx.Client(timeout=30, follow_redirects=False) as client:
-        anonymous = client.get(ORIGIN + "/health")
+        anonymous = _fetch_health_with_retry(client, wait_timeout=wait_timeout, poll_interval=poll_interval)
         report["anonymous_health_status"] = anonymous.status_code
         anonymous.raise_for_status()
         if anonymous.status_code != 200:
@@ -330,14 +390,18 @@ def run_smoke(
         # readiness above never needs a token and no token enters page JavaScript.
         auth_token = get_token() if token is None else token
         gc_client = Client(REPO, token=auth_token, verbose=False)
-        if generate:
-            results, passed = _run_chat_smoke(gc_client)
-            report["native_gpu_turns"] = results
-            report["two_turn_memory_passed"] = passed
-            if not passed:
-                raise RuntimeError("The second reply did not recall the codeword.")
-        if image:
-            report["image_generation"] = _run_image_smoke(gc_client)
+        try:
+            if generate:
+                results, passed = _run_chat_smoke(gc_client)
+                report["native_gpu_turns"] = results
+                report["two_turn_memory_passed"] = passed
+                if not passed:
+                    raise RuntimeError("The second reply did not recall the codeword.")
+            if image:
+                report["image_generation"] = _run_image_smoke(gc_client)
+        finally:
+            if hasattr(gc_client, "close"):
+                gc_client.close()
 
     if canary_cancel:
         report["cancel_canary"] = _run_cancel_canary()

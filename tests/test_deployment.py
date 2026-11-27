@@ -250,13 +250,31 @@ class DeployGateAndRollbackTests(unittest.TestCase):
 
     def test_deploy_publish_rolls_back_and_exits_nonzero_when_live_smoke_fails(self):
         api = self._make_deploy_api(previous_sha="prev1234567890", commit_oid="badcommit98765")
+        seen_rollback_state = {}
+
+        def fake_snapshot_download(**kwargs):
+            snap_root = Path(kwargs["local_dir"])
+            (snap_root / ".cache" / "huggingface").mkdir(parents=True, exist_ok=True)
+            (snap_root / ".cache" / "huggingface" / "metadata").write_text("meta", encoding="utf-8")
+            (snap_root / "server.py").write_text("# previous snapshot", encoding="utf-8")
+            return str(snap_root)
+
+        def fake_upload_folder(**kwargs):
+            if api.upload_folder.call_count == 1:
+                return SimpleNamespace(oid="badcommit98765")
+            folder = Path(kwargs["folder_path"])
+            seen_rollback_state["cache_exists"] = (folder / ".cache").exists()
+            seen_rollback_state["server_exists"] = (folder / "server.py").is_file()
+            return SimpleNamespace(oid="rollback999999")
+
+        api.upload_folder.side_effect = fake_upload_folder
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
         with (
             mock.patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
             mock.patch.object(deploy, "HfApi", return_value=api),
             mock.patch.object(deploy, "account_age", return_value=120),
-            mock.patch.object(deploy, "snapshot_download", return_value="C:/tmp/snapshot") as snap_mock,
+            mock.patch.object(deploy, "snapshot_download", side_effect=fake_snapshot_download) as snap_mock,
             mock.patch.object(smoke_space, "run_smoke", side_effect=RuntimeError("smoke failed")),
             mock.patch("sys.argv", ["deploy.py", "--publish"]),
             contextlib.redirect_stdout(stdout_buf),
@@ -270,9 +288,14 @@ class DeployGateAndRollbackTests(unittest.TestCase):
         self.assertEqual(snap_mock.call_args.kwargs["repo_type"], "space")
         self.assertEqual(snap_mock.call_args.kwargs["revision"], "prev1234567890")
         self.assertEqual(api.upload_folder.call_count, 2)
+        self.assertFalse(seen_rollback_state.get("cache_exists"))
+        self.assertTrue(seen_rollback_state.get("server_exists"))
         rb_kwargs = api.upload_folder.call_args_list[1].kwargs
         self.assertEqual(rb_kwargs["delete_patterns"], "*")
-        self.assertEqual(rb_kwargs["ignore_patterns"], [".git", ".git/**"])
+        self.assertEqual(
+            rb_kwargs["ignore_patterns"],
+            [".git", ".git/**", ".cache", ".cache/**", ".huggingface", ".huggingface/**"],
+        )
         self.assertIn("badcommi", rb_kwargs["commit_message"])
         self.assertIn("prev1234", rb_kwargs["commit_message"])
         events = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
@@ -363,6 +386,109 @@ class DeployGateAndRollbackTests(unittest.TestCase):
                 timeout_api, expected_commit="target123", timeout=0.0, poll_interval=0.01
             )
 
+    def test_wait_for_space_running_checks_runtime_raw_sha_and_domain_ready(self):
+        api = mock.Mock()
+        api.space_info.side_effect = [
+            SimpleNamespace(private=False, sha="target123"),
+            SimpleNamespace(private=False, sha="target123"),
+            SimpleNamespace(private=False, sha="target123"),
+            SimpleNamespace(private=False, sha="target123"),
+        ]
+        api.get_space_runtime.side_effect = [
+            SimpleNamespace(
+                stage="RUNNING",
+                requested_hardware="zero-a10g",
+                hardware="zero-a10g",
+                raw={"sha": "old"},
+            ),
+            SimpleNamespace(
+                stage="BUILD_ERROR",
+                requested_hardware="zero-a10g",
+                hardware=None,
+                raw={"sha": "old"},
+            ),
+            SimpleNamespace(
+                stage="RUNNING",
+                requested_hardware="zero-a10g",
+                hardware="zero-a10g",
+                raw={"sha": "target123", "domains": [{"domain": "x.hf.space", "stage": "PENDING"}]},
+            ),
+            SimpleNamespace(
+                stage="RUNNING",
+                requested_hardware="zero-a10g",
+                hardware="zero-a10g",
+                raw={"sha": "target123", "domains": [{"domain": "x.hf.space", "stage": "READY"}]},
+            ),
+        ]
+        with mock.patch.object(smoke_space.time, "sleep") as sleep_mock:
+            info, runtime = smoke_space.wait_for_space_running(
+                api, expected_commit="target123", timeout=30.0, poll_interval=1.0
+            )
+        self.assertEqual(info.sha, "target123")
+        self.assertEqual(runtime.raw["sha"], "target123")
+        self.assertEqual(runtime.raw["domains"][0]["stage"], "READY")
+        self.assertEqual(sleep_mock.call_count, 3)
+
+    def test_smoke_health_retries_transient_502_503_when_waiting_and_fails_immediately_when_not(self):
+        api = mock.Mock()
+        api.space_info.return_value = SimpleNamespace(private=False, sha="commit123")
+        api.get_space_runtime.return_value = SimpleNamespace(
+            stage="RUNNING",
+            requested_hardware="zero-a10g",
+            hardware="zero-a10g",
+            raw={"sha": "commit123", "domains": [{"stage": "READY"}]},
+        )
+        real_client_cls = httpx.Client
+
+        def _make_health_factory(outcomes, recorded):
+            idx = {"n": 0}
+
+            def handler(request):
+                recorded.append(request)
+                pos = min(idx["n"], len(outcomes) - 1)
+                idx["n"] += 1
+                item = outcomes[pos]
+                if isinstance(item, Exception):
+                    raise item
+                if item == 200:
+                    return httpx.Response(200, json=self.VALID_HEALTH)
+                return httpx.Response(item, text="bad gateway")
+
+            return lambda **kwargs: real_client_cls(transport=httpx.MockTransport(handler))
+
+        retry_requests = []
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(smoke_space.time, "sleep") as sleep_mock,
+            mock.patch.object(
+                smoke_space.httpx,
+                "Client",
+                side_effect=_make_health_factory(
+                    [httpx.ConnectError("edge reset"), 502, 503, 200],
+                    retry_requests,
+                ),
+            ),
+        ):
+            report = smoke_space.run_smoke(wait_timeout=10.0, poll_interval=0.1)
+        self.assertEqual(report["anonymous_health_status"], 200)
+        self.assertEqual(len(retry_requests), 4)
+        self.assertEqual(sleep_mock.call_count, 3)
+
+        no_retry_requests = []
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(smoke_space.time, "sleep") as no_sleep,
+            mock.patch.object(
+                smoke_space.httpx,
+                "Client",
+                side_effect=_make_health_factory([502, 200], no_retry_requests),
+            ),
+        ):
+            with self.assertRaises(httpx.HTTPStatusError):
+                smoke_space.run_smoke(wait_timeout=0.0)
+        self.assertEqual(len(no_retry_requests), 1)
+        no_sleep.assert_not_called()
+
     def test_smoke_image_uses_bearer_header_and_fails_closed(self):
         api = mock.Mock()
         api.space_info.return_value = SimpleNamespace(private=False, sha="commit123")
@@ -444,21 +570,53 @@ class DeployGateAndRollbackTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         smoke_space.run_smoke(image=True)
 
-        # Missing capability token on private image must fail closed
-        gc_missing_tok = mock.Mock()
-        gc_missing_tok.submit.return_value = FakeJob({
-            "image_id": "imgabc123",
-            "url": "/api/image/view/imgabc123",
-            "status": "completed",
-        })
+        # Missing capability token or uppercase FAILED/CANCELLED terminal status must fail closed
+        for label, bad_payload, err_regex in (
+            (
+                "missing_token",
+                {"image_id": "imgabc123", "url": "/api/image/view/imgabc123", "status": "completed"},
+                r"capability token",
+            ),
+            (
+                "uppercase_failed",
+                {"status": "FAILED", "image_id": "img1", "token": "tok1"},
+                r"terminal status FAILED",
+            ),
+            (
+                "uppercase_cancelled",
+                {"status": "CANCELLED", "image_id": "img1", "token": "tok1"},
+                r"terminal status CANCELLED",
+            ),
+        ):
+            with self.subTest(case=label):
+                gc_bad = mock.Mock()
+                gc_bad.submit.return_value = FakeJob(bad_payload)
+                with (
+                    mock.patch.object(smoke_space, "HfApi", return_value=api),
+                    mock.patch.object(smoke_space, "get_token", return_value="hf_test"),
+                    mock.patch("gradio_client.Client", return_value=gc_bad),
+                    mock.patch.object(smoke_space.httpx, "Client", side_effect=_make_httpx_factory([])),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, err_regex):
+                        smoke_space.run_smoke(image=True)
+                gc_bad.close.assert_called_once()
+
+        # Incomplete image job gets cancelled in finally if result() raises
+        unfinished_job = mock.Mock()
+        unfinished_job.result.side_effect = TimeoutError("timed out")
+        unfinished_job.done.return_value = False
+        gc_timeout = mock.Mock()
+        gc_timeout.submit.return_value = unfinished_job
         with (
             mock.patch.object(smoke_space, "HfApi", return_value=api),
             mock.patch.object(smoke_space, "get_token", return_value="hf_test"),
-            mock.patch("gradio_client.Client", return_value=gc_missing_tok),
+            mock.patch("gradio_client.Client", return_value=gc_timeout),
             mock.patch.object(smoke_space.httpx, "Client", side_effect=_make_httpx_factory([])),
         ):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(TimeoutError):
                 smoke_space.run_smoke(image=True)
+        unfinished_job.cancel.assert_called_once()
+        gc_timeout.close.assert_called_once()
 
     def test_smoke_generate_prints_single_json_and_verifies_security_headers_and_canary(self):
         api = mock.Mock()

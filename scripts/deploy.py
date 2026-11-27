@@ -74,7 +74,7 @@ def rollback_space(
     failed_short = (failed_commit or "unknown")[:8]
     prev_short = previous_sha[:8]
     try:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             snapshot_dir = snapshot_download(
                 repo_id=repo_id,
                 repo_type="space",
@@ -89,7 +89,9 @@ def rollback_space(
                 repo_type="space",
                 folder_path=snapshot_dir,
                 delete_patterns="*",
-                ignore_patterns=[".git", ".git/**"],
+                ignore_patterns=[
+                    ".git", ".git/**", ".cache", ".cache/**", ".huggingface", ".huggingface/**",
+                ],
                 commit_message=f"Rollback failed deploy {failed_short} to {prev_short}",
             )
         return {
