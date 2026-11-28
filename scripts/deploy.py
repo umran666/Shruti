@@ -2,11 +2,14 @@
 
 import argparse
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
 from huggingface_hub.utils import get_session
 
@@ -14,6 +17,11 @@ ACCOUNT = "Umranz"
 REPO_ID = f"{ACCOUNT}/Shruti-Soft-Chat"
 HARDWARE = "zero-a10g"
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import smoke_space  # noqa: E402
+
 SOURCE_FILES = (
     "server.py", "inference.py", "chat_core.py", "visitors.py", "image_service.py", "image_backend.py", "requirements.txt", "README.md",
 )
@@ -24,6 +32,82 @@ ASSET_SUFFIXES = {
 
 def emit(**values):
     print(json.dumps(values, default=str, ensure_ascii=False))
+
+
+def run_pre_upload_checks(
+    root: Path = ROOT,
+    python_executable: str = sys.executable,
+) -> list[dict]:
+    """Run local lint, JS lifecycle tests, and pytest fail-closed before touching HF Hub."""
+    checks = [
+        ("ruff", [python_executable, "-m", "ruff", "check", "."]),
+        ("node_tests", ["node", "--test", "tests/frontend-lifecycle.mjs", "tests/multimodal-lifecycle.mjs"]),
+        ("pytest", [python_executable, "-m", "pytest", "tests/", "--tb=short", "-q"]),
+    ]
+    results = []
+    for label, cmd in checks:
+        try:
+            proc = subprocess.run(cmd, cwd=root, check=False)
+        except OSError as exc:
+            raise RuntimeError(f"Pre-upload check '{label}' failed to launch ({cmd[0]}): {exc}") from exc
+        if proc.returncode != 0:
+            raise RuntimeError(f"Pre-upload check '{label}' failed with exit code {proc.returncode}.")
+        results.append({"check": label, "returncode": 0})
+    return results
+
+
+def rollback_space(
+    api,
+    repo_id: str = REPO_ID,
+    previous_sha: str | None = None,
+    failed_commit: str | None = None,
+) -> dict:
+    """Restore previous_sha snapshot if available; catch rollback errors so outer abort still runs."""
+    if not previous_sha:
+        return {
+            "attempted": False,
+            "restored": False,
+            "reason": "no_previous_sha",
+            "previous_sha": None,
+            "failed_commit": failed_commit,
+        }
+    failed_short = (failed_commit or "unknown")[:8]
+    prev_short = previous_sha[:8]
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snapshot_dir = snapshot_download(
+                repo_id=repo_id,
+                repo_type="space",
+                revision=previous_sha,
+                local_dir=tmpdir,
+            )
+            local_cache = Path(snapshot_dir) / ".cache"
+            if local_cache.exists():
+                shutil.rmtree(local_cache, ignore_errors=True)
+            rollback_commit = api.upload_folder(
+                repo_id=repo_id,
+                repo_type="space",
+                folder_path=snapshot_dir,
+                delete_patterns="*",
+                ignore_patterns=[".git", ".git/**"],
+                commit_message=f"Rollback failed deploy {failed_short} to {prev_short}",
+            )
+        return {
+            "attempted": True,
+            "restored": True,
+            "previous_sha": previous_sha,
+            "failed_commit": failed_commit,
+            "rollback_commit": getattr(rollback_commit, "oid", None),
+        }
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "restored": False,
+            "previous_sha": previous_sha,
+            "failed_commit": failed_commit,
+            "error": str(exc),
+            "manual_rollback": f"Restore revision {previous_sha} on {repo_id}",
+        }
 
 
 def upload_manifest():
@@ -87,6 +171,9 @@ def account_age(api):
 
 
 def deploy(publish=False):
+    if publish:
+        run_pre_upload_checks()
+
     api = HfApi()
     identity = api.whoami()
     if identity.get("name") != ACCOUNT or identity.get("type") != "user":
@@ -131,6 +218,7 @@ def deploy(publish=False):
         emit(url=f"https://huggingface.co/spaces/{REPO_ID}", published=False)
         return
 
+    previous_sha = getattr(info, "sha", None) if info is not None else None
     if info is None:
         api.create_repo(
             repo_id=REPO_ID, repo_type="space", private=False,
@@ -146,10 +234,51 @@ def deploy(publish=False):
     info = api.space_info(REPO_ID)
     runtime = api.get_space_runtime(REPO_ID)
     verify_target(info, runtime)
+
+    try:
+        live_smoke = smoke_space.run_smoke(
+            generate=True,
+            image=True,
+            expected_commit=commit.oid,
+            wait_timeout=360.0,
+            verify_security_headers=True,
+            canary_cancel=True,
+        )
+    except Exception as smoke_error:
+        rollback = rollback_space(
+            api,
+            repo_id=REPO_ID,
+            previous_sha=previous_sha,
+            failed_commit=commit.oid,
+        )
+        emit(
+            url=f"https://huggingface.co/spaces/{REPO_ID}",
+            commit=commit.oid,
+            previous_sha=previous_sha,
+            source_uploaded=True,
+            gpu_smoke_test="failed",
+            smoke_error=str(smoke_error),
+            rollback=rollback,
+        )
+        if rollback.get("restored"):
+            rollback_note = f"Rolled back Space to {previous_sha}."
+        elif previous_sha:
+            rollback_note = f"Rollback failed; manual restore required to {previous_sha}."
+        else:
+            rollback_note = "No previous revision existed to roll back."
+        raise RuntimeError(f"Live smoke verification failed: {smoke_error}. {rollback_note}") from smoke_error
+
     emit(
-        url=f"https://huggingface.co/spaces/{REPO_ID}", commit=commit.oid,
-        private=info.private, sdk=info.sdk, runtime=runtime_summary(runtime),
-        source_uploaded=True, gpu_smoke_test="not performed by deployment script",
+        url=f"https://huggingface.co/spaces/{REPO_ID}",
+        commit=commit.oid,
+        previous_sha=previous_sha,
+        private=info.private,
+        sdk=info.sdk,
+        runtime=runtime_summary(runtime),
+        source_uploaded=True,
+        pre_upload_checks="passed",
+        gpu_smoke_test="passed",
+        live_smoke=live_smoke,
     )
 
 

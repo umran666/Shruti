@@ -1,12 +1,14 @@
 import contextlib
 import io
 import json
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import httpx
+from huggingface_hub.errors import RepositoryNotFoundError
 
 from scripts import deploy, smoke_space
 
@@ -113,6 +115,454 @@ class PublicDeploymentTests(unittest.TestCase):
         self.assertNotIn("1bca53f6c", script_text)
         self.assertIn("SHRUTI_TEST_IMAGE_ID", script_text)
         self.assertIn("SHRUTI_TEST_TOKEN", script_text)
+
+
+class DeployGateAndRollbackTests(unittest.TestCase):
+    VALID_HEALTH = {
+        "model_loaded": True,
+        "model": smoke_space.MODEL_ID,
+        "revision": smoke_space.MODEL_REVISION,
+    }
+
+    def _make_deploy_api(self, previous_sha="prev1234567890", commit_oid="newcommit12345"):
+        api = mock.Mock()
+        api.endpoint = "https://huggingface.co"
+        api.whoami.return_value = {"name": deploy.ACCOUNT, "type": "user", "isPro": False}
+        api.list_spaces.return_value = []
+        pre_info = SimpleNamespace(private=False, sdk="gradio", sha=previous_sha) if previous_sha else None
+        post_info = SimpleNamespace(private=False, sdk="gradio", sha=commit_oid)
+        running = SimpleNamespace(stage="RUNNING", requested_hardware=deploy.HARDWARE, hardware=deploy.HARDWARE)
+        building = SimpleNamespace(stage="BUILDING", requested_hardware=deploy.HARDWARE, hardware=None)
+
+        if pre_info is None:
+            not_found = RepositoryNotFoundError(
+                "not found",
+                response=httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co")),
+            )
+            api.space_info.side_effect = [not_found, post_info, post_info]
+            api.get_space_runtime.side_effect = [building, building]
+        else:
+            api.space_info.side_effect = [pre_info, post_info, post_info]
+            api.get_space_runtime.side_effect = [running, building, building]
+
+        api.upload_folder.side_effect = [
+            SimpleNamespace(oid=commit_oid),
+            SimpleNamespace(oid="rollback999999"),
+        ]
+        return api
+
+    def test_deploy_and_smoke_share_same_module_instance(self):
+        self.assertIs(deploy.smoke_space, smoke_space)
+
+    def test_pre_upload_checks_fail_closed_for_each_gate_and_missing_runner(self):
+        expected_cmds = [
+            [sys.executable, "-m", "ruff", "check", "."],
+            ["node", "--test", "tests/frontend-lifecycle.mjs", "tests/multimodal-lifecycle.mjs"],
+            [sys.executable, "-m", "pytest", "tests/", "--tb=short", "-q"],
+        ]
+        with mock.patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run_mock:
+            deploy.run_pre_upload_checks()
+        self.assertEqual([c.args[0] for c in run_mock.call_args_list], expected_cmds)
+        for call in run_mock.call_args_list:
+            self.assertEqual(call.kwargs.get("cwd"), deploy.ROOT)
+
+        for fail_idx, label in enumerate(("ruff", "node", "pytest")):
+            with self.subTest(failing_step=label):
+                outcomes = [
+                    SimpleNamespace(returncode=(1 if idx == fail_idx else 0))
+                    for idx in range(fail_idx + 1)
+                ]
+                with mock.patch.object(deploy.subprocess, "run", side_effect=outcomes) as fail_mock:
+                    with self.assertRaises(RuntimeError):
+                        deploy.run_pre_upload_checks()
+                self.assertEqual(fail_mock.call_count, fail_idx + 1)
+
+        with mock.patch.object(deploy.subprocess, "run", side_effect=FileNotFoundError("node not found")):
+            with self.assertRaisesRegex(RuntimeError, "node"):
+                deploy.run_pre_upload_checks()
+
+    def test_deploy_publish_aborts_before_upload_when_pre_upload_checks_fail(self):
+        api = self._make_deploy_api()
+        for fail_idx, label in enumerate(("ruff", "node", "pytest")):
+            with self.subTest(failing_step=label):
+                outcomes = [
+                    SimpleNamespace(returncode=(1 if idx == fail_idx else 0))
+                    for idx in range(fail_idx + 1)
+                ]
+                with (
+                    mock.patch.object(deploy.subprocess, "run", side_effect=outcomes),
+                    mock.patch.object(deploy, "HfApi", return_value=api),
+                    mock.patch.object(deploy, "account_age", return_value=120),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        deploy.deploy(publish=True)
+                api.create_repo.assert_not_called()
+                api.upload_folder.assert_not_called()
+
+    def test_deploy_check_only_remains_read_only_and_skips_pre_upload_checks(self):
+        api = mock.Mock()
+        api.whoami.return_value = {"name": deploy.ACCOUNT, "type": "user", "isPro": False}
+        api.space_info.return_value = SimpleNamespace(private=False, sdk="gradio", sha="abc123")
+        api.get_space_runtime.return_value = SimpleNamespace(
+            stage="RUNNING", requested_hardware=deploy.HARDWARE, hardware=deploy.HARDWARE
+        )
+        api.list_spaces.return_value = []
+        output = io.StringIO()
+        with (
+            mock.patch.object(deploy, "HfApi", return_value=api),
+            mock.patch.object(deploy, "account_age", return_value=120),
+            mock.patch.object(deploy.subprocess, "run") as run_mock,
+            mock.patch.object(smoke_space, "run_smoke") as smoke_mock,
+            contextlib.redirect_stdout(output),
+        ):
+            deploy.deploy(publish=False)
+        run_mock.assert_not_called()
+        smoke_mock.assert_not_called()
+        api.upload_folder.assert_not_called()
+
+    def test_deploy_publish_runs_live_smoke_and_emits_passed(self):
+        api = self._make_deploy_api(previous_sha="prev1234567890", commit_oid="newcommit12345")
+        smoke_report = {"stage": "RUNNING", "two_turn_memory_passed": True}
+        output = io.StringIO()
+        with (
+            mock.patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run_mock,
+            mock.patch.object(deploy, "HfApi", return_value=api),
+            mock.patch.object(deploy, "account_age", return_value=120),
+            mock.patch.object(smoke_space, "run_smoke", return_value=smoke_report) as smoke_mock,
+            contextlib.redirect_stdout(output),
+        ):
+            deploy.deploy(publish=True)
+
+        self.assertEqual(run_mock.call_count, 3)
+        api.upload_folder.assert_called_once()
+        smoke_mock.assert_called_once_with(
+            generate=True,
+            image=True,
+            expected_commit="newcommit12345",
+            wait_timeout=360.0,
+            verify_security_headers=True,
+            canary_cancel=True,
+        )
+        events = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+        final_event = events[-1]
+        self.assertEqual(final_event["gpu_smoke_test"], "passed")
+        self.assertEqual(final_event["live_smoke"], smoke_report)
+
+    def test_deploy_publish_rolls_back_and_exits_nonzero_when_live_smoke_fails(self):
+        api = self._make_deploy_api(previous_sha="prev1234567890", commit_oid="badcommit98765")
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+            mock.patch.object(deploy, "HfApi", return_value=api),
+            mock.patch.object(deploy, "account_age", return_value=120),
+            mock.patch.object(deploy, "snapshot_download", return_value="C:/tmp/snapshot") as snap_mock,
+            mock.patch.object(smoke_space, "run_smoke", side_effect=RuntimeError("smoke failed")),
+            mock.patch("sys.argv", ["deploy.py", "--publish"]),
+            contextlib.redirect_stdout(stdout_buf),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            exit_code = deploy.main()
+
+        self.assertEqual(exit_code, 1)
+        snap_mock.assert_called_once()
+        self.assertEqual(snap_mock.call_args.kwargs["repo_id"], deploy.REPO_ID)
+        self.assertEqual(snap_mock.call_args.kwargs["repo_type"], "space")
+        self.assertEqual(snap_mock.call_args.kwargs["revision"], "prev1234567890")
+        self.assertEqual(api.upload_folder.call_count, 2)
+        rb_kwargs = api.upload_folder.call_args_list[1].kwargs
+        self.assertEqual(rb_kwargs["delete_patterns"], "*")
+        self.assertEqual(rb_kwargs["ignore_patterns"], [".git", ".git/**"])
+        self.assertIn("badcommi", rb_kwargs["commit_message"])
+        self.assertIn("prev1234", rb_kwargs["commit_message"])
+        events = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(events[-1]["gpu_smoke_test"], "failed")
+        self.assertTrue(events[-1]["rollback"]["restored"])
+
+    def test_deploy_publish_handles_missing_previous_sha_and_rollback_exception(self):
+        api_initial = self._make_deploy_api(previous_sha=None, commit_oid="firstcommit111")
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+            mock.patch.object(deploy, "HfApi", return_value=api_initial),
+            mock.patch.object(deploy, "account_age", return_value=120),
+            mock.patch.object(deploy, "snapshot_download") as snap_mock,
+            mock.patch.object(smoke_space, "run_smoke", side_effect=RuntimeError("initial smoke boom")),
+            mock.patch("sys.argv", ["deploy.py", "--publish"]),
+            contextlib.redirect_stdout(stdout_buf),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            exit_code = deploy.main()
+        self.assertEqual(exit_code, 1)
+        api_initial.create_repo.assert_called_once()
+        snap_mock.assert_not_called()
+        self.assertEqual(api_initial.upload_folder.call_count, 1)
+
+        api_rb_fail = self._make_deploy_api(previous_sha="prev1234567890", commit_oid="badcommit22222")
+        stdout_buf2 = io.StringIO()
+        stderr_buf2 = io.StringIO()
+        with (
+            mock.patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+            mock.patch.object(deploy, "HfApi", return_value=api_rb_fail),
+            mock.patch.object(deploy, "account_age", return_value=120),
+            mock.patch.object(deploy, "snapshot_download", side_effect=OSError("snapshot network error")),
+            mock.patch.object(smoke_space, "run_smoke", side_effect=RuntimeError("smoke failed")),
+            mock.patch("sys.argv", ["deploy.py", "--publish"]),
+            contextlib.redirect_stdout(stdout_buf2),
+            contextlib.redirect_stderr(stderr_buf2),
+        ):
+            exit_code2 = deploy.main()
+        self.assertEqual(exit_code2, 1)
+        events2 = [json.loads(line) for line in stdout_buf2.getvalue().splitlines() if line.strip()]
+        self.assertFalse(events2[-1]["rollback"]["restored"])
+        self.assertIn("snapshot network error", events2[-1]["rollback"]["error"])
+        self.assertIn("prev1234567890", stderr_buf2.getvalue())
+
+    def test_wait_for_space_running_polls_until_commit_and_fails_on_terminal_stages(self):
+        api = mock.Mock()
+        api.space_info.side_effect = [
+            SimpleNamespace(private=False, sha="old"),
+            SimpleNamespace(private=False, sha="target123"),
+            SimpleNamespace(private=False, sha="target123"),
+        ]
+        api.get_space_runtime.side_effect = [
+            SimpleNamespace(stage="RUNNING", requested_hardware="zero-a10g", hardware="zero-a10g"),
+            SimpleNamespace(stage="BUILDING", requested_hardware="zero-a10g", hardware=None),
+            SimpleNamespace(stage="RUNNING", requested_hardware="zero-a10g", hardware="zero-a10g"),
+        ]
+        with mock.patch.object(smoke_space.time, "sleep") as sleep_mock:
+            info, runtime = smoke_space.wait_for_space_running(
+                api, expected_commit="target123", timeout=30.0, poll_interval=1.0
+            )
+        self.assertEqual(info.sha, "target123")
+        self.assertEqual(runtime.stage, "RUNNING")
+        self.assertEqual(sleep_mock.call_count, 2)
+
+        for stage in ("BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "PAUSED"):
+            with self.subTest(stage=stage):
+                err_api = mock.Mock()
+                err_api.space_info.return_value = SimpleNamespace(private=False, sha="target123")
+                err_api.get_space_runtime.return_value = SimpleNamespace(
+                    stage=stage, requested_hardware="zero-a10g", hardware=None
+                )
+                with mock.patch.object(smoke_space.time, "sleep") as err_sleep:
+                    with self.assertRaisesRegex(RuntimeError, stage):
+                        smoke_space.wait_for_space_running(
+                            err_api, expected_commit="target123", timeout=60.0, poll_interval=5.0
+                        )
+                err_sleep.assert_not_called()
+
+        timeout_api = mock.Mock()
+        timeout_api.space_info.return_value = SimpleNamespace(private=False, sha="target123")
+        timeout_api.get_space_runtime.return_value = SimpleNamespace(
+            stage="BUILDING", requested_hardware="zero-a10g", hardware=None
+        )
+        with self.assertRaisesRegex(RuntimeError, r"(?i)timed out|timeout"):
+            smoke_space.wait_for_space_running(
+                timeout_api, expected_commit="target123", timeout=0.0, poll_interval=0.01
+            )
+
+    def test_smoke_image_uses_bearer_header_and_fails_closed(self):
+        api = mock.Mock()
+        api.space_info.return_value = SimpleNamespace(private=False, sha="commit123")
+        api.get_space_runtime.return_value = SimpleNamespace(
+            stage="RUNNING", requested_hardware="zero-a10g", hardware="zero-a10g"
+        )
+
+        class FakeJob:
+            def __init__(self, result_val):
+                self._res = result_val
+
+            def result(self, timeout=120):
+                return self._res
+
+            def done(self):
+                return True
+
+            def cancel(self):
+                pass
+
+        real_client_cls = httpx.Client
+
+        def _make_httpx_factory(recorded, view_status=200, view_headers=None, view_body=b"W" * 2048):
+            hdrs = {"Referrer-Policy": "no-referrer", "content-type": "image/webp"}
+            if view_headers is not None:
+                hdrs = view_headers
+
+            def handler(request):
+                recorded.append(request)
+                if request.url.path == "/health":
+                    return httpx.Response(200, json=self.VALID_HEALTH)
+                if request.url.path.startswith("/api/image/view/"):
+                    return httpx.Response(view_status, content=view_body, headers=hdrs)
+                return httpx.Response(404)
+
+            return lambda **kwargs: real_client_cls(transport=httpx.MockTransport(handler))
+
+        recorded = []
+        gc_client = mock.Mock()
+        gc_client.submit.return_value = FakeJob({
+            "image_id": "imgabc123",
+            "token": "cap-secret-999",
+            "url": "/api/image/view/imgabc123?token=cap-secret-999",
+            "status": "completed",
+        })
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(smoke_space, "get_token", return_value="hf_test"),
+            mock.patch("gradio_client.Client", return_value=gc_client),
+            mock.patch.object(smoke_space.httpx, "Client", side_effect=_make_httpx_factory(recorded)),
+        ):
+            report = smoke_space.run_smoke(image=True)
+
+        view_reqs = [r for r in recorded if r.url.path.startswith("/api/image/view/")]
+        self.assertEqual(len(view_reqs), 1)
+        self.assertEqual(view_reqs[0].url.path, "/api/image/view/imgabc123")
+        self.assertEqual(view_reqs[0].url.query, b"")
+        self.assertEqual(view_reqs[0].headers.get("authorization"), "Bearer cap-secret-999")
+        self.assertEqual(report["image_generation"]["view_status"], 200)
+        self.assertEqual(report["image_generation"]["view_bytes"], 2048)
+
+        for label, bad_kwargs in (
+            ("non_200", {"view_status": 403}),
+            ("missing_referrer_policy", {"view_headers": {"content-type": "image/webp"}}),
+            ("too_small", {"view_body": b"tiny"}),
+        ):
+            with self.subTest(case=label):
+                bad_recorded = []
+                with (
+                    mock.patch.object(smoke_space, "HfApi", return_value=api),
+                    mock.patch.object(smoke_space, "get_token", return_value="hf_test"),
+                    mock.patch("gradio_client.Client", return_value=gc_client),
+                    mock.patch.object(
+                        smoke_space.httpx,
+                        "Client",
+                        side_effect=_make_httpx_factory(bad_recorded, **bad_kwargs),
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        smoke_space.run_smoke(image=True)
+
+        # Missing capability token on private image must fail closed
+        gc_missing_tok = mock.Mock()
+        gc_missing_tok.submit.return_value = FakeJob({
+            "image_id": "imgabc123",
+            "url": "/api/image/view/imgabc123",
+            "status": "completed",
+        })
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(smoke_space, "get_token", return_value="hf_test"),
+            mock.patch("gradio_client.Client", return_value=gc_missing_tok),
+            mock.patch.object(smoke_space.httpx, "Client", side_effect=_make_httpx_factory([])),
+        ):
+            with self.assertRaises(RuntimeError):
+                smoke_space.run_smoke(image=True)
+
+    def test_smoke_generate_prints_single_json_and_verifies_security_headers_and_canary(self):
+        api = mock.Mock()
+        api.space_info.return_value = SimpleNamespace(private=False, sha="commit123")
+        api.get_space_runtime.return_value = SimpleNamespace(
+            stage="RUNNING", requested_hardware="zero-a10g", hardware="zero-a10g"
+        )
+
+        class FakeChatJob:
+            def __init__(self, reply):
+                self._reply = reply
+
+            def __iter__(self):
+                yield self._reply
+
+            def result(self, timeout=90):
+                return self._reply
+
+            def done(self):
+                return True
+
+            def cancel(self):
+                pass
+
+        gc_client = mock.Mock()
+        gc_client.submit.side_effect = [FakeChatJob("noted"), FakeChatJob("marigold")]
+
+        canary_mode = {"allow": False}
+
+        def handler(request):
+            if request.url.path == "/health":
+                return httpx.Response(200, json=self.VALID_HEALTH)
+            if request.url.path == "/":
+                return httpx.Response(200, text="<html></html>", headers={"Referrer-Policy": "no-referrer"})
+            if request.url.path == "/api/image/intent":
+                payload = json.loads(request.content.decode("utf-8"))
+                if payload["message"] == "photo?":
+                    return httpx.Response(
+                        200,
+                        json={"intent": "ambiguous", "is_explicit": False},
+                        headers={"Referrer-Policy": "no-referrer"},
+                    )
+                return httpx.Response(
+                    200,
+                    json={"intent": "explicit_selfie", "is_explicit": True},
+                    headers={"Referrer-Policy": "no-referrer"},
+                )
+            if request.url.path == "/api/image":
+                if not canary_mode["allow"]:
+                    return httpx.Response(429, json={"detail": "Rate limit"})
+                return httpx.Response(
+                    200,
+                    json={"status": "queued", "job_id": "job123", "cancel_token": "ctok-9"},
+                )
+            if request.url.path == "/api/image/cancel/job123":
+                self.assertEqual(request.headers.get("x-cancel-token"), "ctok-9")
+                return httpx.Response(200, json={"status": "cancelled", "job_id": "job123"})
+            return httpx.Response(404)
+
+        real_client_cls = httpx.Client
+        output = io.StringIO()
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(smoke_space, "get_token", return_value="hf_test"),
+            mock.patch("gradio_client.Client", return_value=gc_client),
+            mock.patch.object(
+                smoke_space.httpx,
+                "Client",
+                side_effect=lambda **kwargs: real_client_cls(transport=httpx.MockTransport(handler)),
+            ),
+            mock.patch("sys.argv", ["smoke_space.py", "--generate"]),
+            contextlib.redirect_stdout(output),
+        ):
+            smoke_space.main()
+
+        lines = [line for line in output.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        parsed = json.loads(lines[0])
+        self.assertTrue(parsed["two_turn_memory_passed"])
+
+        # Check verify_security_headers=True and canary_cancel=True (429 warning + 200 cancelled)
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(
+                smoke_space.httpx,
+                "Client",
+                side_effect=lambda **kwargs: real_client_cls(transport=httpx.MockTransport(handler)),
+            ),
+        ):
+            sec_report = smoke_space.run_smoke(verify_security_headers=True, canary_cancel=True)
+        self.assertTrue(sec_report["security_headers"]["verified"])
+        self.assertEqual(sec_report["cancel_canary"]["status"], "warning")
+
+        canary_mode["allow"] = True
+        with (
+            mock.patch.object(smoke_space, "HfApi", return_value=api),
+            mock.patch.object(
+                smoke_space.httpx,
+                "Client",
+                side_effect=lambda **kwargs: real_client_cls(transport=httpx.MockTransport(handler)),
+            ),
+        ):
+            ok_report = smoke_space.run_smoke(verify_security_headers=True, canary_cancel=True)
+        self.assertEqual(ok_report["cancel_canary"]["status"], "cancelled")
 
 
 if __name__ == "__main__":
