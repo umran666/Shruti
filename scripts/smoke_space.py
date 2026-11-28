@@ -193,10 +193,10 @@ def _run_chat_smoke(gc_client) -> tuple[list[dict], bool]:
 
 
 def _sanitize_image_result(img_result: dict) -> dict:
-    """Redact raw capability tokens from emitted smoke report."""
+    """Redact raw capability and cancel tokens from emitted smoke report."""
     sanitized = {}
     for key, value in img_result.items():
-        if key == "token":
+        if key in ("token", "cancel_token"):
             sanitized[key] = "[redacted]"
         elif key == "url" and isinstance(value, str) and "/api/image/view/" in value:
             sanitized[key] = value.split("?", 1)[0]
@@ -388,7 +388,7 @@ def run_smoke(
 
         # Use the caller's existing login for their quota if present; public
         # readiness above never needs a token and no token enters page JavaScript.
-        auth_token = get_token() if token is None else token
+        auth_token = (get_token() if token is None else token) or None
         gc_client = Client(REPO, token=auth_token, verbose=False)
         try:
             if generate:

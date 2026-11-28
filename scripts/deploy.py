@@ -30,8 +30,28 @@ ASSET_SUFFIXES = {
 }
 
 
+def _configure_utf8_streams() -> None:
+    """Reconfigure stdout/stderr to UTF-8 when supported, ignoring non-reconfigurable streams."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+def _write_stderr(message: str) -> None:
+    try:
+        print(message, file=sys.stderr)
+    except UnicodeEncodeError:
+        print(message.encode("ascii", "backslashreplace").decode("ascii"), file=sys.stderr)
+
+
 def emit(**values):
-    print(json.dumps(values, default=str, ensure_ascii=False))
+    try:
+        print(json.dumps(values, default=str, ensure_ascii=False))
+    except UnicodeEncodeError:
+        print(json.dumps(values, default=str, ensure_ascii=True))
 
 
 def run_pre_upload_checks(
@@ -285,6 +305,7 @@ def deploy(publish=False):
 
 
 def main():
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", action="store_true", help="Read-only preflight (the default).")
@@ -294,10 +315,12 @@ def main():
         deploy(publish=args.publish)
     except HfHubHTTPError as error:
         status = error.response.status_code if error.response is not None else "unknown"
-        print(f"Deployment stopped: Hub HTTP {status} ({type(error).__name__}). No fallback attempted.", file=sys.stderr)
+        _write_stderr(
+            f"Deployment stopped: Hub HTTP {status} ({type(error).__name__}). No fallback attempted."
+        )
         return 1
     except (RuntimeError, ValueError, OSError) as error:
-        print(f"Deployment stopped: {error}", file=sys.stderr)
+        _write_stderr(f"Deployment stopped: {error}")
         return 1
     return 0
 

@@ -722,6 +722,181 @@ class DeployGateAndRollbackTests(unittest.TestCase):
             ok_report = smoke_space.run_smoke(verify_security_headers=True, canary_cancel=True)
         self.assertEqual(ok_report["cancel_canary"]["status"], "cancelled")
 
+    class _NoReconfigureStream:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def write(self, data):
+            return self._inner.write(data)
+
+        def flush(self):
+            return self._inner.flush()
+
+    class _FailingReconfigureStream(_NoReconfigureStream):
+        def reconfigure(self, **kwargs):
+            raise io.UnsupportedOperation("reconfigure unsupported")
+
+    @classmethod
+    def _make_cp1252_pair(cls, mode="without_reconfigure"):
+        buf = io.BytesIO()
+        raw = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        if mode == "with_reconfigure":
+            return buf, raw, raw
+        if mode == "without_reconfigure":
+            return buf, raw, cls._NoReconfigureStream(raw)
+        return buf, raw, cls._FailingReconfigureStream(raw)
+
+    def test_emit_falls_back_to_ascii_json_on_strict_cp1252_stream(self):
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        payload = {"reply": "Here's a photo for Pilot! 📸✨"}
+        with contextlib.redirect_stdout(stream):
+            deploy.emit(live_smoke=payload)
+            stream.flush()
+        decoded = buf.getvalue().decode("cp1252")
+        self.assertEqual(json.loads(decoded), {"live_smoke": payload})
+        stream.detach()
+
+    def test_deploy_main_succeeds_with_emoji_live_smoke_on_strict_cp1252(self):
+        emoji_smoke = {"stage": "RUNNING", "reply": "Here's a photo for Pilot! 📸✨"}
+        for mode in ("with_reconfigure", "without_reconfigure", "reconfigure_unsupported"):
+            with self.subTest(mode=mode):
+                api = self._make_deploy_api(
+                    previous_sha="prev1234567890",
+                    commit_oid="newcommit12345",
+                )
+                out_buf, raw_out, stdout_stream = self._make_cp1252_pair(mode)
+                _, raw_err, stderr_stream = self._make_cp1252_pair(mode)
+
+                with (
+                    mock.patch.object(
+                        deploy.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0),
+                    ),
+                    mock.patch.object(deploy, "HfApi", return_value=api),
+                    mock.patch.object(deploy, "account_age", return_value=120),
+                    mock.patch.object(smoke_space, "run_smoke", return_value=emoji_smoke),
+                    mock.patch("sys.argv", ["deploy.py", "--publish"]),
+                    contextlib.redirect_stdout(stdout_stream),
+                    contextlib.redirect_stderr(stderr_stream),
+                ):
+                    exit_code = deploy.main()
+                    stdout_stream.flush()
+                    stderr_stream.flush()
+
+                self.assertEqual(exit_code, 0)
+                if mode == "with_reconfigure":
+                    self.assertEqual(raw_out.encoding.lower().replace("_", "-"), "utf-8")
+                    self.assertEqual(raw_err.encoding.lower().replace("_", "-"), "utf-8")
+                    raw_text = out_buf.getvalue().decode("utf-8")
+                else:
+                    raw_text = out_buf.getvalue().decode("cp1252")
+                events = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+                self.assertEqual(events[-1]["gpu_smoke_test"], "passed")
+                self.assertEqual(events[-1]["live_smoke"], emoji_smoke)
+                raw_out.detach()
+                raw_err.detach()
+
+    def test_deploy_main_handles_emoji_error_on_strict_cp1252_stderr_without_reconfigure(self):
+        api = self._make_deploy_api(previous_sha=None, commit_oid="firstcommit111")
+        _, raw_out, stdout_stream = self._make_cp1252_pair("without_reconfigure")
+        err_buf, raw_err, stderr_stream = self._make_cp1252_pair("without_reconfigure")
+        with (
+            mock.patch.object(
+                deploy.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=0),
+            ),
+            mock.patch.object(deploy, "HfApi", return_value=api),
+            mock.patch.object(deploy, "account_age", return_value=120),
+            mock.patch.object(
+                smoke_space,
+                "run_smoke",
+                side_effect=RuntimeError("smoke failed 📸✨"),
+            ),
+            mock.patch("sys.argv", ["deploy.py", "--publish"]),
+            contextlib.redirect_stdout(stdout_stream),
+            contextlib.redirect_stderr(stderr_stream),
+        ):
+            exit_code = deploy.main()
+            stdout_stream.flush()
+            stderr_stream.flush()
+
+        self.assertEqual(exit_code, 1)
+        err_text = err_buf.getvalue().decode("cp1252")
+        self.assertIn("Deployment stopped: Live smoke verification failed", err_text)
+        raw_out.detach()
+        raw_err.detach()
+
+    def test_smoke_sanitize_image_result_redacts_token_and_cancel_token(self):
+        sanitized = smoke_space._sanitize_image_result({
+            "image_id": "img123",
+            "token": "cap-secret-1",
+            "cancel_token": "cancel-secret-2",
+            "url": "/api/image/view/img123?token=cap-secret-1",
+            "status": "completed",
+        })
+        self.assertEqual(sanitized["token"], "[redacted]")
+        self.assertEqual(sanitized["cancel_token"], "[redacted]")
+        self.assertEqual(sanitized["url"], "/api/image/view/img123")
+        self.assertEqual(sanitized["image_id"], "img123")
+        self.assertEqual(sanitized["status"], "completed")
+
+    def test_smoke_normalizes_empty_auth_token_to_none(self):
+        api = mock.Mock()
+        api.space_info.return_value = SimpleNamespace(private=False, sha="commit123")
+        api.get_space_runtime.return_value = SimpleNamespace(
+            stage="RUNNING", requested_hardware="zero-a10g", hardware="zero-a10g"
+        )
+
+        class FakeChatJob:
+            def __init__(self, reply):
+                self._reply = reply
+
+            def __iter__(self):
+                yield self._reply
+
+            def result(self, timeout=90):
+                return self._reply
+
+            def done(self):
+                return True
+
+            def cancel(self):
+                pass
+
+        real_client_cls = httpx.Client
+
+        def handler(request):
+            if request.url.path == "/health":
+                return httpx.Response(200, json=self.VALID_HEALTH)
+            return httpx.Response(404)
+
+        for label, passed_token, cached_token in (
+            ("explicit_empty_token", "", "hf_cached"),
+            ("cached_empty_token", None, ""),
+        ):
+            with self.subTest(case=label):
+                gc_client = mock.Mock()
+                gc_client.submit.side_effect = [FakeChatJob("noted"), FakeChatJob("marigold")]
+                with (
+                    mock.patch.object(smoke_space, "HfApi", return_value=api),
+                    mock.patch.object(smoke_space, "get_token", return_value=cached_token),
+                    mock.patch("gradio_client.Client", return_value=gc_client) as client_cls,
+                    mock.patch.object(
+                        smoke_space.httpx,
+                        "Client",
+                        side_effect=lambda **kwargs: real_client_cls(
+                            transport=httpx.MockTransport(handler)
+                        ),
+                    ),
+                ):
+                    report = smoke_space.run_smoke(generate=True, token=passed_token)
+                self.assertTrue(report["two_turn_memory_passed"])
+                client_cls.assert_called_once_with(smoke_space.REPO, token=None, verbose=False)
+                gc_client.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

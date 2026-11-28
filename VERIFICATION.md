@@ -52,15 +52,15 @@ This document records the engineering verification state for `Umranz/Shruti-Soft
 
 ## 4. Verification Matrix & Observed Evidence
 
-### Local Post-Task-C1 Suite Baseline (`codex/zerogpu-chat` @ `b90819c`)
+### Local Suite Baseline (`codex/zerogpu-chat` — Milestone C Final Review Fix Wave)
 
 | Check | Command | Observed Result |
 |---|---|---|
 | **Linter (`ruff`)** | `.\.venv\Scripts\python.exe -m ruff check .` | Exit `0` (`All checks passed!`) |
 | **Frontend & Multimodal JS** | `node --test tests/frontend-lifecycle.mjs tests/multimodal-lifecycle.mjs` | Exit `0` (`27 pass, 0 fail`) |
-| **Full Python Suite (`pytest`)** | `.\.venv\Scripts\python.exe -m pytest tests/ --tb=short -q` | Exit `0` (`587 passed, 2 skipped, 4 warnings, 571 subtests passed` in `205.97s`; the 2 pre-existing skips in `tests/test_adversarial_v3_m1.py` skip when optional local Qwen HF snapshot cache files are absent on disk) |
-| **Deploy Gate Checks (`C1`)** | `.\.venv\Scripts\python.exe -m pytest tests/test_deployment.py tests/test_v3_e2e.py -v` | Exit `0` (`147 passed, 2 warnings, 23 subtests passed` covering pre-upload fail-closed gate, `wait_for_space_running` + `runtime.raw["sha"]`/domain `READY`, transient `502`/`503`/`504` `/health` retry, `Bearer` image view verification, cancel canary, and `rollback_space`) |
-| **Preflight (`--check-only`)** | `.\.venv\Scripts\python.exe scripts/deploy.py --check-only` | Exit `0` (`mode="check-only"`, `published=false`, `stage="RUNNING"`) |
+| **Full Python Suite (`pytest`)** | `.\.venv\Scripts\python.exe -m pytest tests/ --tb=short -q` | Exit `0` (`592 passed, 2 skipped, 4 warnings, 576 subtests passed` in `231.80s`; the 2 pre-existing skips in `tests/test_adversarial_v3_m1.py` skip when optional local Qwen HF snapshot cache files are absent on disk) |
+| **Deploy Gate Checks (`C1`)** | `.\.venv\Scripts\python.exe -m pytest tests/test_deployment.py tests/test_v3_e2e.py -v` | Exit `0` (`152 passed, 2 warnings, 28 subtests passed` covering pre-upload fail-closed gate, Windows `cp1252` UTF-8/ASCII fallback, `wait_for_space_running` + `runtime.raw["sha"]`/domain `READY`, transient `502`/`503`/`504` `/health` retry, `Bearer` image view verification + `cancel_token` redaction, empty auth-token normalization, cancel canary, and `rollback_space`) |
+| **Preflight (`--check-only` @ `b90819c`)** | `.\.venv\Scripts\python.exe scripts/deploy.py --check-only` | Exit `0` (`mode="check-only"`, `published=false`, `stage="RUNNING"`) |
 
 ### Live Space Deployments (`Umranz/Shruti-Soft-Chat`, `zero-a10g`) Prior to Milestone C Publish
 
