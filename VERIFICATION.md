@@ -1,6 +1,6 @@
 # Verification — Shruti Soft Chat Production Hardening (MOSS-Image-SFT on ZeroGPU)
 
-This document records the engineering verification state for `Umranz/Shruti-Soft-Chat` on branch `codex/zerogpu-chat`, covering Milestones A, B, and Milestone C pre-publish checks (prior to Milestone C Gate C `deploy.py --publish`).
+This document records the engineering verification state for `Umranz/Shruti-Soft-Chat` on branch `codex/zerogpu-chat`, covering Milestones A, B, and C (including the live Gate C fail-closed `deploy.py --publish` run).
 
 ---
 
@@ -69,7 +69,7 @@ This document records the engineering verification state for `Umranz/Shruti-Soft
 | **Gate A (Milestone A)** | Hub `1eeddbd4e667810621c0a3891b2bf1d691cfe4d6` (local `92ff447`) | Space `RUNNING` on `zero-a10g`; verified `GET /health`, `GET /api/image/config` (`moss`), `POST /api/image/intent` (`5/5`), `/chat`, `/generate_image` (`832x1216` `.webp`), CSRF `403`, completed-job cancel `409`, async cancel `200 CANCELLED`. |
 | **Gate B (Milestone B — HTTP & Gradio)** | Hub `56d5c58690faa8725774d0c10481518c68a1b9b3` (local `0ad89bd`) | Space `RUNNING`; verified `GET /` (`Referrer-Policy: no-referrer`, `<meta name="referrer" content="no-referrer">`, `app.js?v=20261126-b2`), `/chat` `"photo?"` with no false photo claim, HF-authenticated `/generate_image` (`image_id: 904109a379b249adaf859383a33309d1`, `832x1216` `.webp`), `/api/image/view/` (`Authorization: Bearer` `200`, legacy `?token=` `200` + `Deprecation: true`, wrong/bare `Bearer` + valid `?token=` `403`), and `smoke_space.py --generate` (`marigold` two-turn recall passed). |
 | **Gate B (Live Browser Scope)** | `https://umranz-shruti-soft-chat.hf.space` | Direct top-level browser run passed Steps 1–5 (`no-referrer`, `app.js?v=20261126-b2`, 0 console errors, 0 `?token=` leaks, 0 `/api/image/intent` calls on casual chat, `ambiguous` `"photo?"` with 0 photo cards, explicit selfie intent + clean `"ZeroGPU quota exceeded"` retry card on Step 6 under anonymous ZeroGPU quota). Embedded HF `<iframe>` inspection was blocked under browser Turbo `*` cross-site subframe redaction; full interactive `blob:`/`ObjectURL`/Lightbox/Memories/Download/Reset flows are verified in `tests/multimodal-lifecycle.mjs`. |
-| **Gate C (Milestone C)** | Pending | `scripts/deploy.py --publish` pre-upload + live smoke gate verified locally in `b90819c`; live Milestone C Hub publish runs after Task 2 doc sync and Whole-Branch Final Review. |
+| **Gate C (Milestone C)** | Hub `56d5c58690faa8725774d0c10481518c68a1b9b3` (zero-manifest-diff from `4ff3745`) | `.\.venv\Scripts\python.exe scripts/deploy.py --publish` exited `0` (`"pre_upload_checks": "passed"`, `"gpu_smoke_test": "passed"`): pre-upload `ruff` (`0`), `node --test` (`27/27`), `pytest` (`592 passed, 2 skipped, 576 subtests passed`); Space `RUNNING` on `zero-a10g`; `anonymous_health_status: 200`; `security_headers` verified (`home_status: 200`, `ambiguous_intent: "ambiguous"`, `explicit_intent: "explicit_selfie"`); two-turn `marigold` `/chat` passed (`9.95s` / `1.61s` TTFT); `/generate_image` (`832x1216` `.webp`, `142,736` bytes, `Authorization: Bearer` view `200`, `Referrer-Policy: no-referrer`, `cancel_canary` non-fatal `409` warning). |
 
 ---
 
